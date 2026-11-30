@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import urllib.parse
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict
 from zoneinfo import ZoneInfo
@@ -34,6 +35,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_API_KEYS_RAW = os.getenv("GEMINI_API_KEYS", "")
 ALLOWED_USER_ID_RAW = os.getenv("ALLOWED_USER_ID")
 TIMEZONE_STR = os.getenv("TIMEZONE", "Asia/Tashkent")
+TELEGRAM_CALL_USER = os.getenv("TELEGRAM_CALL_USER", "").strip()
 
 API_KEYS_POOL: list[str] = []
 for k in (GEMINI_API_KEYS_RAW or "").split(","):
@@ -1186,7 +1188,32 @@ def format_response_with_sources(response, strict_book_sources: bool = False) ->
     return text
 
 
-# --- 7. Orqa fon Eslatma Tekshiruvchisi ---
+# --- 7. Telegram Qo'ng'iroq va Orqa fon Eslatma Tekshiruvchisi ---
+async def make_telegram_call(text: str) -> bool:
+    """CallMeBot API orqali Telegram'dan qo'ng'iroq qilib eslatmani o'qib beradi."""
+    if not TELEGRAM_CALL_USER:
+        return False
+
+    clean_msg = text.replace("‘", "'").replace("’", "'").strip()[:240]
+    encoded_text = urllib.parse.quote(clean_msg)
+    encoded_user = urllib.parse.quote(TELEGRAM_CALL_USER)
+
+    url = (
+        f"https://api.callmebot.com/start.php?user={encoded_user}"
+        f"&text={encoded_text}&lang=en-US-Standard-C&rpt=2"
+    )
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                result = (await resp.text()).strip()
+                logging.info(f"CallMeBot javobi ({resp.status}): {result}")
+                return resp.status == 200
+    except Exception as e:
+        logging.error(f"Telegram qo'ng'iroq qilishda xatolik: {e}")
+        return False
+
+
 async def reminder_scheduler():
     while True:
         try:
@@ -1206,6 +1233,9 @@ async def reminder_scheduler():
                     prefix = "Kunlik eslatma" if is_daily else "Rejalashtirilgan eslatma"
                     alert_text = f"Janob, {prefix.lower()} vaqti keldi: {msg_text}"
                     try:
+                        # Telegram qo'ng'iroq qilish (agar TELEGRAM_CALL_USER sozlangan bo'lsa)
+                        await make_telegram_call(alert_text)
+
                         if is_voice_mode_enabled(user_id):
                             voice_bytes = await text_to_speech(alert_text)
                             voice_file = BufferedInputFile(
@@ -1397,7 +1427,7 @@ async def cmd_start(message: Message):
         "rasmiy soliq manbalari (soliq.uz, my.soliq.uz), ishonchli kutubxonalardan kitoblarning audio va PDF shakllarini qidirish, "
         "YouTube hamda ochiq Telegram kanallaridan qidirish va yuklash "
         "(O‘zbekiston Respublikasi qonunchiligida taqiqlangan ma’ruza, kitob va kanallar qat’iy filtrlangan holda), "
-        "ovozli aloqa, eslatmalar hamda Excel, Word, PDF va TXT hujjatlarni tahlil qilish va yaratish tayyor."
+        "ovozli aloqa, Telegram qo‘ng‘iroqli eslatmalar hamda Excel, Word, PDF va TXT hujjatlarni tahlil qilish va yaratish tayyor."
     )
     save_message_to_db(user_id, "model", welcome_text)
     await send_jarvis_reply(message, welcome_text, force_voice=True)
@@ -1800,4 +1830,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
