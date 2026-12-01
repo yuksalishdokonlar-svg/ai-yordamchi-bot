@@ -2964,8 +2964,8 @@ async def main():
     await start_web_server()
     asyncio.create_task(reminder_scheduler())
     asyncio.create_task(youtube_subscription_watcher())
-    await asyncio.sleep(1.5)
-    await dp.start_polling(bot, drop_pending_updates=True)
+    await asyncio.sleep(3.5)
+    await dp.start_polling(bot, drop_pending_updates=False)
 
 
 if __name__ == "__main__":
