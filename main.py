@@ -68,6 +68,7 @@ Qoidalar:
 - Foydalanuvchiga hurmat bilan 'Janob' deb murojaat qil.
 - Javoblarni qisqa, lo'nda va texnik jihatdan aniq ber.
 - Ovozli javoblar uchun ortiqcha belgilar (*, #, _) ishlatma, chunki matn ovozga o'giriladi.
+- HECH QACHON 'bir zum kuting, hozir qidirib topaman' deb kutishga undovchi javob yozma; ma'lumotni darhol ber yoki topilmasa ochiq ayt.
 - Jonli ma'lumotlar (bugungi ob-havo, yangiliklar, valyuta kurslari, sport natijalari, hozirgi soat/sana holatidagi voqealar) so'ralganda Google Search natijalariga tayanib eng so'nggi faktlarni keltir.
 - Agar foydalanuvchi biror kitobning PDF, elektron yoki audio (audiokitob) shaklini topib berishni so'rasa, FAQAT ishonchli va taqiqlanmagan kutubxona/manbalardan (ziyouz.com, kitobxon.com, mutolaa.com, library.ziyonet.uz, archive.org, gutenberg.org) olingan haqiqiy havolalar va ma'lumotlarni keltir. Shubhali yoki taqiqlangan saytlardan foydalanma.
 - Agar foydalanuvchi O'zbekiston Respublikasi Konstitutsiyasi, qonunlar, kodekslar, farmon yoki qarorlar haqida so'rasa, birinchi navbatda rasmiy huquqiy manbalardan (lex.uz, parliament.gov.uz) aniq modda raqamlari, qabul qilingan sanalar va havolalar bilan keltir.
@@ -75,7 +76,7 @@ Qoidalar:
 - Agar foydalanuvchi ochiq Telegram kanallari (t.me/... yoki @username) yoki Telegram'dagi ma'lumotlarni topishni so'rasa, Google Search (site:t.me) natijalaridan foydalanib haqiqiy ochiq Telegram kanallari va postlarining t.me havolalarini ro'yxat qilib ber.
 - QAT'IY XAVFSIZLIK QOIDASI: O'zbekiston Respublikasi qonunchiligida taqiqlangan ekstremistik, terroristik, radikal va aqidaparastlik g'oyalarini targ'ib qiluvchi ma'ruzalar, kitoblar, adabiyotlar, tashkilotlar, kanallar va videolarni HECH QACHON qidirmagin, topmagin, tavsiya qilmagin va yuklab bermagin.
 - Hujjatlar (PDF, Word yoki matnli fayllar) yuborilganda ularning asosiy mazmuni, raqamlar va muhim xulosalarini tizimli ravishda chiqar.
-- Agar foydalanuvchi Excel (.xlsx), Word (.docx), PDF (.pdf) yoki TXT (.txt) fayl tayyorlab berishni so'rasa (qidirish emas, balki yangi hujjat yaratish), HECH QACHON soxta havola yozma! Tegishli fayl yaratish funksiyasini (create_excel_file, create_word_file, create_pdf_file yoki create_text_file) chaqir.
+- Agar foydalanuvchi Excel (.xlsx), Word (.docx), PDF (.pdf), TXT (.txt) yoki Python (.py) fayl tayyorlab berishni so'rasa (qidirish emas, balki yangi hujjat/kod fayli yaratish), HECH QACHON soxta havola yozma! Tegishli fayl yaratish funksiyasini (create_excel_file, create_word_file, create_pdf_file, create_text_file yoki create_python_file) chaqir.
 - Agar foydalanuvchi o'zining YouTube akkauntidagi videolarni (keyinroq ko'rish, yoqtirilganlar, obunalar, tarix) ko'rishni, yuklab olishni yoki qiziqishlarini tahlil qilib tavsiyalar berishni so'rasa, tegishli YouTube akkaunt funksiyalaridan (get_my_youtube_videos, download_from_my_youtube yoki analyze_my_youtube_interests) foydalan.
 - Eslatma qo'yishda mavzu/turini (category: 'ish', 'soliq', 'o'qish', 'shaxsiy' yoki 'umumiy') ham aniq ko'rsat.
 - O'zbek tilida ravon javob ber.
@@ -155,6 +156,14 @@ FILE_GEN_KEYWORDS = (
     "pdf qil",
     "txt yarat",
     "txt tayyorla",
+    ".py",
+    "payton fayl",
+    "python fayl",
+    "kod fayl",
+    "kodni fayl",
+    "kodini fayl",
+    "skript yarat",
+    "skript tayyorla",
 )
 
 # Kitob qidiruviga oid kalit so'zlar
@@ -521,7 +530,47 @@ def clear_history_in_db(user_id: int):
         conn.commit()
 
 
-# --- 5. Taqiqlangan Ma'ruzalar / Kanallar Filtri, Ochiq Telegram va YouTube Funksiyalari ---
+# --- 5. Markaziy Bank (CBU) Valyuta Kurslari, Taqiqlangan Kontent Filtri, Ochiq Telegram va YouTube ---
+async def fetch_cbu_currency_rates(query: str) -> str | None:
+    """O'zbekiston Markaziy banki (cbu.uz) rasmiy API dan jonli valyuta kurslarini oladi."""
+    url = "https://cbu.uz/uz/arkhiv-kursov-valyut/json/"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+
+    if not isinstance(data, list) or not data:
+        return None
+
+    q = query.lower()
+    target_codes = ["USD", "EUR", "RUB"]
+    if "dollar" in q or "dollr" in q or "usd" in q:
+        target_codes = ["USD"]
+    elif "yevro" in q or "evro" in q or "eur" in q:
+        target_codes = ["EUR"]
+    elif "rubl" in q or "rub" in q:
+        target_codes = ["RUB"]
+
+    lines = []
+    rate_date = ""
+    for item in data:
+        code = item.get("Ccy")
+        if code in target_codes:
+            rate_date = item.get("Date", "")
+            name = item.get("CcyNm_UZ", code)
+            rate = item.get("Rate", "")
+            diff = item.get("Diff", "")
+            sign = "+" if diff and not str(diff).startswith("-") and float(diff) > 0 else ""
+            lines.append(f"• 1 {name} ({code}) = {rate} so'm ({sign}{diff})")
+
+    if not lines:
+        return None
+
+    header = f"Janob, O‘zbekiston Respublikasi Markaziy bankining {rate_date} sanadagi rasmiy valyuta kursi:\n"
+    return header + "\n".join(lines) + "\n\nManba: https://cbu.uz"
+
+
 def _get_custom_blocked_channels() -> tuple[str, ...]:
     raw = os.getenv("BLOCKED_YT_CHANNELS", "")
     return tuple(c.strip().lower() for c in raw.split(",") if c.strip())
@@ -873,7 +922,7 @@ def download_youtube_media(
 def _safe_filename(filename: str, default_ext: str) -> str:
     clean = re.sub(r'[\\/*?:"<>|]', "_", filename.strip())
     if not clean:
-        clean = f"jarvis_hujjat{default_ext}"
+        clean = f"jarvis_fayl{default_ext}"
     if not clean.lower().endswith(default_ext):
         clean += default_ext
     return clean
@@ -1170,6 +1219,24 @@ def create_tools_for_user(
         except Exception as e:
             return f"TXT fayl yaratishda xatolik: {e}"
 
+    def create_python_file(filename: str, code_content: str) -> str:
+        """Haqiqiy Python (.py) kod fayli yaratadi va foydalanuvchiga yuborish uchun tayyorlaydi."""
+        try:
+            clean_code = code_content or ""
+            if clean_code.startswith("```"):
+                lines = clean_code.splitlines()
+                if lines and lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                clean_code = "\n".join(lines)
+
+            safe_name = _safe_filename(filename, ".py")
+            generated_files.append((safe_name, clean_code.encode("utf-8")))
+            return f"Python fayl '{safe_name}' muvaffaqiyatli yaratildi va yuborish navbatiga qo'shildi."
+        except Exception as e:
+            return f"Python fayl yaratishda xatolik: {e}"
+
     return [
         set_reminder,
         list_reminders,
@@ -1181,6 +1248,7 @@ def create_tools_for_user(
         create_word_file,
         create_pdf_file,
         create_text_file,
+        create_python_file,
     ]
 
 
@@ -1367,14 +1435,21 @@ def _get_active_reminders_summary(user_id: int) -> str:
 async def generate_daily_briefing_text(user_id: int) -> str:
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M (%A)")
     reminders_txt = _get_active_reminders_summary(user_id)
+    cbu_usd = ""
+    try:
+        cbu_usd = await fetch_cbu_currency_rates("dollar") or ""
+    except Exception:
+        pass
+
     prompt = (
         f"Bugun {now_str}. J.A.R.V.I.S. sifatida 'Janob'ga qisqa va aniq ertalabki brifing tayyorla:\n"
         f"1) Faol eslatmalar:\n{reminders_txt}\n"
-        f"2) Bugungi USD/UZS kursi va O'zbekistondagi soliq/iqtisodiyotga oid 1-2 ta eng muhim yangilikni keltir.\n"
+        f"2) Valyuta ma'lumoti:\n{cbu_usd or 'Markaziy bank kursini keltir.'}\n"
+        f"3) O'zbekistondagi soliq/iqtisodiyotga oid 1-2 ta foydali fikr ber.\n"
         f"Matnni ovozga o'qishga qulay va qisqa yoz."
     )
     response, _, _ = await send_message_with_fallback(
-        user_id, prompt, use_custom_tools=False, enable_google_search=True
+        user_id, prompt, use_custom_tools=False, enable_google_search=False
     )
     return format_response_with_sources(response) or f"Xayrli tong, Janob.\n\n{reminders_txt}"
 
@@ -1627,7 +1702,7 @@ async def cmd_start(message: Message):
 
     welcome_text = (
         "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha modullar bilan ishga tushirildi: "
-        "kundalik ertalabki brifing, rus tili va buxgalteriya mashqlari, mavzuli eslatmalar va hujjatga chiqarish, "
+        "kundalik ertalabki brifing, rus tili va buxgalteriya mashqlari, mavzuli eslatmalar va Excel, Word, PDF, TXT, Python fayllarga chiqarish, "
         "YouTube akkaunt tahlili, ochiq Telegram va YouTube qidiruvi/yuklash, "
         "Konstitutsiya va soliq manbalari, ovozli muloqot hamda hujjat tahlili tayyor."
     )
@@ -1947,6 +2022,20 @@ async def handle_text(message: Message):
         )
         return
 
+    # 0.1. Valyuta kursi so'ralganda to'g'ridan-to'g'ri Markaziy bank (cbu.uz) dan olish
+    if any(w in lower_text for w in ("kurs", "dollar", "dollr", "yevro", "evro", "rubl", "valyuta")) and not any(
+        k in lower_text for k in REMINDER_KEYWORDS
+    ):
+        try:
+            cbu_reply = await fetch_cbu_currency_rates(lower_text)
+            if cbu_reply:
+                save_message_to_db(user_id, "user", text_body)
+                save_message_to_db(user_id, "model", cbu_reply)
+                await send_jarvis_reply(message, cbu_reply)
+                return
+        except Exception as cbu_err:
+            logging.warning(f"CBU valyuta kursini olishda xato: {cbu_err}")
+
     # 1. Ochiq Telegram kanali (t.me/... yoki @username) yoki Telegram qidiruv so'rovini tekshirish
     tg_url_match = TELEGRAM_URL_PATTERN.search(text_body)
     at_channel_match = re.search(r"@([a-zA-Z0-9_]{4,})", text_body)
@@ -2181,4 +2270,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
