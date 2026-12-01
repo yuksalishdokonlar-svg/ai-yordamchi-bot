@@ -1199,18 +1199,22 @@ def should_enable_custom_tools(text: str) -> bool:
     )
 
 
-def build_chat_config(user_id: int, custom_tools: list | None = None):
+def build_chat_config(
+    user_id: int,
+    custom_tools: list | None = None,
+    enable_google_search: bool = True,
+):
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S (%A)")
     dynamic_instruction = (
         f"{JARVIS_BASE_INSTRUCTION}\n"
         f"Hozirgi aniq mahalliy sana va vaqt ({TIMEZONE_STR}): {now_str}. "
-        f"Bugungi kun va soat holatidagi savollarga shu vaqt hamda Google Search asosida javob ber."
+        f"Bugungi kun va soat holatidagi savollarga shu vaqt asosida javob ber."
     )
 
     active_tools = (
         custom_tools
         if custom_tools
-        else [types.Tool(google_search=types.GoogleSearch())]
+        else ([types.Tool(google_search=types.GoogleSearch())] if enable_google_search else None)
     )
 
     return types.GenerateContentConfig(
@@ -1221,9 +1225,12 @@ def build_chat_config(user_id: int, custom_tools: list | None = None):
 
 
 async def send_message_with_fallback(
-    user_id: int, message_content: Any, use_custom_tools: bool = False
+    user_id: int,
+    message_content: Any,
+    use_custom_tools: bool = False,
+    enable_google_search: bool = True,
 ):
-    """Bir nechta API kalit va zaxira modellar bo'yicha javob oladi."""
+    """Bir nechta API kalit, zaxira modellar va kerak bo'lsa google_search'siz zaxira urinish bilan javob oladi."""
     history = load_history_from_db(user_id)
     last_error = None
     quota_hit = False
@@ -1233,42 +1240,52 @@ async def send_message_with_fallback(
         key_client = genai.Client(api_key=api_key)
 
         for model_id in FALLBACK_MODELS:
-            generated_files: list[tuple[str, bytes]] = []
-            yt_download_requests: list[dict] = []
-            custom_tools = (
-                create_tools_for_user(user_id, generated_files, yt_download_requests)
-                if use_custom_tools
-                else None
+            search_modes = (
+                [True, False]
+                if (not use_custom_tools and enable_google_search)
+                else [False]
             )
-            config = build_chat_config(user_id, custom_tools=custom_tools)
 
-            try:
-                chat = key_client.chats.create(
-                    model=model_id,
-                    history=history,
-                    config=config,
+            for use_search in search_modes:
+                generated_files: list[tuple[str, bytes]] = []
+                yt_download_requests: list[dict] = []
+                custom_tools = (
+                    create_tools_for_user(user_id, generated_files, yt_download_requests)
+                    if use_custom_tools
+                    else None
                 )
-                response = await asyncio.to_thread(chat.send_message, message_content)
-                return response, generated_files, yt_download_requests
-            except Exception as e:
-                last_error = e
-                err_str = str(e)
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    quota_hit = True
-                elif "401" in err_str or "UNAUTHENTICATED" in err_str:
-                    auth_hit = True
-                elif "404" in err_str or "NOT_FOUND" in err_str:
-                    logging.warning(f"{model_id} topilmadi (404), keyingi modelga o'tilmoqda...")
-                logging.warning(
-                    f"{model_id} vaqtincha javob bermadi ({e}), keyingi zaxira modelga o'tilmoqda..."
+                config = build_chat_config(
+                    user_id,
+                    custom_tools=custom_tools,
+                    enable_google_search=use_search,
                 )
-                await asyncio.sleep(1.0)
-                continue
+
+                try:
+                    chat = key_client.chats.create(
+                        model=model_id,
+                        history=history,
+                        config=config,
+                    )
+                    response = await asyncio.to_thread(chat.send_message, message_content)
+                    return response, generated_files, yt_download_requests
+                except Exception as e:
+                    last_error = e
+                    err_str = str(e)
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        quota_hit = True
+                    elif "401" in err_str or "UNAUTHENTICATED" in err_str:
+                        auth_hit = True
+                    elif "404" in err_str or "NOT_FOUND" in err_str:
+                        logging.warning(f"{model_id} topilmadi (404), keyingi variantga o'tilmoqda...")
+                    logging.warning(
+                        f"{model_id} (search={use_search}) javob bermadi ({e}), keyingi variantga o'tilmoqda..."
+                    )
+                    await asyncio.sleep(0.8)
 
     if quota_hit:
         raise RuntimeError(
             "Gemini API bepul kvotasi vaqtincha tugadi (429). Birozdan so‘ng qayta urinib ko‘ring "
-            "yoki Google AI Studio’dan yangi loyiha/API kalit ulab qo‘ying."
+            "yoki boshqa Google-akkaunt / yangi loyihadan API kalit ulab qo‘ying."
         )
     if auth_hit:
         raise RuntimeError(
@@ -1353,11 +1370,11 @@ async def generate_daily_briefing_text(user_id: int) -> str:
     prompt = (
         f"Bugun {now_str}. J.A.R.V.I.S. sifatida 'Janob'ga qisqa va aniq ertalabki brifing tayyorla:\n"
         f"1) Faol eslatmalar:\n{reminders_txt}\n"
-        f"2) Google Search orqali bugungi USD/UZS kursi va O'zbekistondagi soliq/iqtisodiyotga oid 1-2 ta eng muhim yangilikni keltir.\n"
+        f"2) Bugungi USD/UZS kursi va O'zbekistondagi soliq/iqtisodiyotga oid 1-2 ta eng muhim yangilikni keltir.\n"
         f"Matnni ovozga o'qishga qulay va qisqa yoz."
     )
     response, _, _ = await send_message_with_fallback(
-        user_id, prompt, use_custom_tools=False
+        user_id, prompt, use_custom_tools=False, enable_google_search=True
     )
     return format_response_with_sources(response) or f"Xayrli tong, Janob.\n\n{reminders_txt}"
 
@@ -1666,7 +1683,7 @@ async def cmd_russian_lesson(message: Message):
     )
     try:
         response, _, _ = await send_message_with_fallback(
-            user_id, prompt, use_custom_tools=False
+            user_id, prompt, use_custom_tools=False, enable_google_search=False
         )
         raw = response.text or ""
         ru_phrase = ""
@@ -1701,7 +1718,7 @@ async def cmd_accounting_drill(message: Message):
     )
     try:
         response, _, _ = await send_message_with_fallback(
-            user_id, prompt, use_custom_tools=False
+            user_id, prompt, use_custom_tools=False, enable_google_search=False
         )
         reply_text = format_response_with_sources(response)
         await send_jarvis_reply(message, reply_text)
@@ -1763,7 +1780,7 @@ async def handle_document(message: Message):
                 f"--- HUJJAT MATNI ---\n{extracted_text}"
             )
             response, generated_files, _ = await send_message_with_fallback(
-                user_id, full_prompt, use_custom_tools=True
+                user_id, full_prompt, use_custom_tools=True, enable_google_search=False
             )
         else:
             doc_part = types.Part.from_bytes(
@@ -1771,7 +1788,7 @@ async def handle_document(message: Message):
                 mime_type=gemini_mime,
             )
             response, generated_files, _ = await send_message_with_fallback(
-                user_id, [doc_part, prompt_text], use_custom_tools=True
+                user_id, [doc_part, prompt_text], use_custom_tools=True, enable_google_search=False
             )
 
         reply_text = (
@@ -1819,6 +1836,7 @@ async def handle_voice(message: Message):
                 "Agar eslatma qo'yish, fayl yaratish yoki YouTube akkauntdan video olish/tahlil qilish so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
             ],
             use_custom_tools=True,
+            enable_google_search=False,
         )
 
         reply_text = (
@@ -1868,7 +1886,7 @@ async def handle_photo(message: Message):
         )
 
         response, generated_files, _ = await send_message_with_fallback(
-            user_id, [image_part, prompt_text], use_custom_tools=True
+            user_id, [image_part, prompt_text], use_custom_tools=True, enable_google_search=False
         )
 
         reply_text = (
@@ -1978,7 +1996,7 @@ async def handle_text(message: Message):
         )
         try:
             response, _, _ = await send_message_with_fallback(
-                user_id, tg_search_prompt, use_custom_tools=False
+                user_id, tg_search_prompt, use_custom_tools=False, enable_google_search=True
             )
             reply_text = (
                 format_response_with_sources(response)
@@ -2064,6 +2082,28 @@ async def handle_text(message: Message):
         is_tax_query = any(k in lower_text for k in TAX_DOMAIN_KEYWORDS)
         is_legal_query = any(k in lower_text for k in LEGAL_DOMAIN_KEYWORDS)
         strict_book_mode = not needs_custom_tools and is_book_query
+        use_search_for_text = (
+            not needs_custom_tools
+            and (
+                strict_book_mode
+                or is_tax_query
+                or is_legal_query
+                or any(
+                    w in lower_text
+                    for w in (
+                        "ob-havo",
+                        "ob havo",
+                        "kurs",
+                        "valyuta",
+                        "yangilik",
+                        "bugun",
+                        "kecha",
+                        "hozir",
+                        "2026",
+                    )
+                )
+            )
+        )
 
         if strict_book_mode:
             trusted_filter = " OR ".join(f"site:{s}" for s in TRUSTED_BOOK_SITES)
@@ -2089,7 +2129,10 @@ async def handle_text(message: Message):
             query_to_send = text_body
 
         response, generated_files, yt_requests = await send_message_with_fallback(
-            user_id, query_to_send, use_custom_tools=needs_custom_tools
+            user_id,
+            query_to_send,
+            use_custom_tools=needs_custom_tools,
+            enable_google_search=use_search_for_text,
         )
         reply_text = (
             format_response_with_sources(response, strict_book_sources=strict_book_mode)
@@ -2138,4 +2181,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
