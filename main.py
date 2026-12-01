@@ -82,9 +82,15 @@ Qoidalar:
 """
 
 FALLBACK_MODELS = [
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.0-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-4-carbon",
 ]
 TTS_VOICE = "uz-UZ-SardorNeural"
 RU_TTS_VOICE = "ru-RU-DmitryNeural"
@@ -1613,6 +1619,14 @@ async def cmd_start(message: Message):
     await send_jarvis_reply(message, welcome_text, force_voice=True)
 
 
+@dp.message(Command("clear"))
+async def cmd_clear(message: Message):
+    clear_history_in_db(message.from_user.id)
+    await message.answer(
+        "Suhbat xotirasi tozalandi, Janob.", reply_markup=MAIN_MENU_KEYBOARD
+    )
+
+
 @dp.message(Command("voice"))
 async def cmd_voice_toggle(message: Message):
     user_id = message.from_user.id
@@ -1886,15 +1900,13 @@ async def handle_text(message: Message):
 
     # Menyu tugmalariga tezkor javoblar
     if text_body == "📋 Eslatmalar":
-        message.text = "Barcha faol eslatmalarimni ko'rsat"
-        text_body = message.text
+        text_body = "Barcha faol eslatmalarimni ko'rsat"
         lower_text = text_body.lower()
     elif text_body == "🔊 Ovoz rejimi":
         await cmd_voice_toggle(message)
         return
     elif text_body == "📊 YouTube tahlil":
-        message.text = "YouTube akkauntimni tahlil qilib, qaysi mavzuda ko'p video ko'rayotganimga qarab tavsiyalar ber"
-        text_body = message.text
+        text_body = "YouTube akkauntimni tahlil qilib, qaysi mavzuda ko'p video ko'rayotganimga qarab tavsiyalar ber"
         lower_text = text_body.lower()
     elif text_body == "🌅 Brifing":
         await cmd_briefing(message)
@@ -1906,10 +1918,7 @@ async def handle_text(message: Message):
         await cmd_accounting_drill(message)
         return
     elif text_body == "🧹 Xotirani tozalash":
-        clear_history_in_db(user_id)
-        await message.answer(
-            "Suhbat xotirasi tozalandi, Janob.", reply_markup=MAIN_MENU_KEYBOARD
-        )
+        await cmd_clear(message)
         return
 
     # 0. O'zbekiston Respublikasida taqiqlangan ma'ruzalar, kitoblar, ekstremistik oqimlar va manbalarni bloklash
@@ -2130,4 +2139,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
