@@ -8,7 +8,6 @@ import os
 import re
 import sqlite3
 import tempfile
-import urllib.parse
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict
 from zoneinfo import ZoneInfo
@@ -19,7 +18,14 @@ import yt_dlp
 from aiohttp import web
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, FSInputFile, Message, TelegramObject
+from aiogram.types import (
+    BufferedInputFile,
+    FSInputFile,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    TelegramObject,
+)
 from docx import Document
 from dotenv import load_dotenv
 from fpdf import FPDF
@@ -35,7 +41,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_API_KEYS_RAW = os.getenv("GEMINI_API_KEYS", "")
 ALLOWED_USER_ID_RAW = os.getenv("ALLOWED_USER_ID")
 TIMEZONE_STR = os.getenv("TIMEZONE", "Asia/Tashkent")
-TELEGRAM_CALL_USER = os.getenv("TELEGRAM_CALL_USER", "").strip()
+BRIEFING_HOUR = int(os.getenv("BRIEFING_HOUR", "8"))
+BRIEFING_MINUTE = int(os.getenv("BRIEFING_MINUTE", "0"))
 
 API_KEYS_POOL: list[str] = []
 for k in (GEMINI_API_KEYS_RAW or "").split(","):
@@ -69,7 +76,8 @@ Qoidalar:
 - QAT'IY XAVFSIZLIK QOIDASI: O'zbekiston Respublikasi qonunchiligida taqiqlangan ekstremistik, terroristik, radikal va aqidaparastlik g'oyalarini targ'ib qiluvchi ma'ruzalar, kitoblar, adabiyotlar, tashkilotlar, kanallar va videolarni HECH QACHON qidirmagin, topmagin, tavsiya qilmagin va yuklab bermagin.
 - Hujjatlar (PDF, Word yoki matnli fayllar) yuborilganda ularning asosiy mazmuni, raqamlar va muhim xulosalarini tizimli ravishda chiqar.
 - Agar foydalanuvchi Excel (.xlsx), Word (.docx), PDF (.pdf) yoki TXT (.txt) fayl tayyorlab berishni so'rasa (qidirish emas, balki yangi hujjat yaratish), HECH QACHON soxta havola yozma! Tegishli fayl yaratish funksiyasini (create_excel_file, create_word_file, create_pdf_file yoki create_text_file) chaqir.
-- Agar foydalanuvchi o'zining YouTube akkauntidagi videolarni (keyinroq ko'rish, yoqtirilganlar, obunalar, tarix) ko'rishni yoki yuklab olishni so'rasa, tegishli YouTube akkaunt funksiyalaridan (get_my_youtube_videos yoki download_from_my_youtube) foydalan.
+- Agar foydalanuvchi o'zining YouTube akkauntidagi videolarni (keyinroq ko'rish, yoqtirilganlar, obunalar, tarix) ko'rishni, yuklab olishni yoki qiziqishlarini tahlil qilib tavsiyalar berishni so'rasa, tegishli YouTube akkaunt funksiyalaridan (get_my_youtube_videos, download_from_my_youtube yoki analyze_my_youtube_interests) foydalan.
+- Eslatma qo'yishda mavzu/turini (category: 'ish', 'soliq', 'o'qish', 'shaxsiy' yoki 'umumiy') ham aniq ko'rsat.
 - O'zbek tilida ravon javob ber.
 """
 
@@ -79,8 +87,28 @@ FALLBACK_MODELS = [
     "gemini-3.0-flash",
 ]
 TTS_VOICE = "uz-UZ-SardorNeural"
+RU_TTS_VOICE = "ru-RU-DmitryNeural"
 DB_PATH = "jarvis_memory.db"
 MAX_HISTORY_MESSAGES = 20
+
+MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[
+        [
+            KeyboardButton(text="📋 Eslatmalar"),
+            KeyboardButton(text="🔊 Ovoz rejimi"),
+            KeyboardButton(text="📊 YouTube tahlil"),
+        ],
+        [
+            KeyboardButton(text="🌅 Brifing"),
+            KeyboardButton(text="🇷🇺 Rus tili"),
+            KeyboardButton(text="📒 Buxgalteriya"),
+        ],
+        [
+            KeyboardButton(text="🧹 Xotirani tozalash"),
+        ],
+    ],
+    resize_keyboard=True,
+)
 
 # Ishonchli kitob manbalari
 TRUSTED_BOOK_SITES = (
@@ -161,6 +189,10 @@ MY_YT_KEYWORDS = (
     "playlist",
     "kanalim",
     "saqlangan",
+    "tahlil",
+    "taxlil",
+    "tavsiya",
+    "qiziqish",
 )
 
 # Ochiq Telegram qidiruv kalit so'zlari
@@ -369,7 +401,8 @@ def init_db():
             """
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id INTEGER PRIMARY KEY,
-                voice_mode INTEGER NOT NULL DEFAULT 0
+                voice_mode INTEGER NOT NULL DEFAULT 1,
+                last_briefing_date TEXT DEFAULT ''
             )
             """
         )
@@ -380,17 +413,21 @@ def init_db():
                 user_id INTEGER NOT NULL,
                 remind_at TEXT NOT NULL,
                 message TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'umumiy',
                 is_daily INTEGER NOT NULL DEFAULT 0,
                 is_sent INTEGER NOT NULL DEFAULT 0
             )
             """
         )
-        try:
-            conn.execute(
-                "ALTER TABLE reminders ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0"
-            )
-        except sqlite3.OperationalError:
-            pass
+        for sql_alter in (
+            "ALTER TABLE reminders ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE reminders ADD COLUMN category TEXT NOT NULL DEFAULT 'umumiy'",
+            "ALTER TABLE user_settings ADD COLUMN last_briefing_date TEXT DEFAULT ''",
+        ):
+            try:
+                conn.execute(sql_alter)
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
 
 
@@ -400,12 +437,10 @@ def is_voice_mode_enabled(user_id: int) -> bool:
             "SELECT voice_mode FROM user_settings WHERE user_id = ?", (user_id,)
         )
         row = cursor.fetchone()
-        return bool(row[0]) if row else False
+        return bool(row[0]) if row else True
 
 
-def toggle_voice_mode(user_id: int) -> bool:
-    current = is_voice_mode_enabled(user_id)
-    new_state = not current
+def set_voice_mode(user_id: int, enabled: bool) -> bool:
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
@@ -413,10 +448,38 @@ def toggle_voice_mode(user_id: int) -> bool:
             VALUES (?, ?)
             ON CONFLICT(user_id) DO UPDATE SET voice_mode = excluded.voice_mode
             """,
-            (user_id, int(new_state)),
+            (user_id, int(enabled)),
         )
         conn.commit()
-    return new_state
+    return enabled
+
+
+def toggle_voice_mode(user_id: int) -> bool:
+    current = is_voice_mode_enabled(user_id)
+    return set_voice_mode(user_id, not current)
+
+
+def get_last_briefing_date(user_id: int) -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "SELECT COALESCE(last_briefing_date, '') FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+        return row[0] if row else ""
+
+
+def set_last_briefing_date(user_id: int, date_str: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO user_settings (user_id, voice_mode, last_briefing_date)
+            VALUES (?, 1, ?)
+            ON CONFLICT(user_id) DO UPDATE SET last_briefing_date = excluded.last_briefing_date
+            """,
+            (user_id, date_str),
+        )
+        conn.commit()
 
 
 def save_message_to_db(user_id: int, role: str, text: str):
@@ -813,13 +876,29 @@ def _safe_filename(filename: str, default_ext: str) -> str:
     return clean
 
 
+def _normalize_category(category: str | None) -> str:
+    c = (category or "umumiy").strip().lower()
+    if any(k in c for k in ("soliq", "buxgalter", "qqs", "hisobot")):
+        return "soliq"
+    if any(k in c for k in ("ish", "ofis", "mijoz", "topshiriq")):
+        return "ish"
+    if any(k in c for k in ("o'qish", "oqish", "rus", "dars", "kitob", "o'rgan")):
+        return "o'qish"
+    if any(k in c for k in ("shaxsiy", "uy", "sog'liq", "sogliq", "oila")):
+        return "shaxsiy"
+    return "umumiy"
+
+
 def create_tools_for_user(
     user_id: int,
     generated_files: list,
     yt_download_requests: list,
 ):
     def set_reminder(
-        remind_at_iso: str, reminder_text: str, is_daily: bool = False
+        remind_at_iso: str,
+        reminder_text: str,
+        is_daily: bool = False,
+        category: str = "umumiy",
     ) -> str:
         """Belgilangan sana va vaqtga bir martalik yoki har kuni takrorlanadigan eslatma o'rnatadi."""
         try:
@@ -838,13 +917,15 @@ def create_tools_for_user(
                         f"Hozirgi vaqt: {now.strftime('%Y-%m-%d %H:%M:%S')}."
                     )
 
+            cat = _normalize_category(category)
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.execute(
-                    "INSERT INTO reminders (user_id, remind_at, message, is_daily) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO reminders (user_id, remind_at, message, category, is_daily) VALUES (?, ?, ?, ?, ?)",
                     (
                         user_id,
                         dt.strftime("%Y-%m-%d %H:%M:%S"),
                         reminder_text,
+                        cat,
                         int(is_daily),
                     ),
                 )
@@ -853,31 +934,42 @@ def create_tools_for_user(
 
             mode_label = "har kuni takrorlanadigan" if is_daily else "bir martalik"
             return (
-                f"Muvaffaqiyatli saqlandi [ID: {new_id}]: '{reminder_text}' ({mode_label}) "
+                f"Muvaffaqiyatli saqlandi [ID: {new_id} | {cat}]: '{reminder_text}' ({mode_label}) "
                 f"eslatmasi {dt.strftime('%Y-%m-%d %H:%M:%S')} ga o'rnatildi."
             )
         except ValueError:
             return "Xatolik: Vaqt formati noto'g'ri. 'YYYY-MM-DD HH:MM:SS' formatidan foydalanish kerak."
 
-    def list_reminders() -> str:
-        """Foydalanuvchining faol eslatmalari ro'yxatini qaytaradi."""
+    def list_reminders(category: str | None = None) -> str:
+        """Foydalanuvchining faol eslatmalari ro'yxatini (ixtiyoriy tur/mavzu bo'yicha) qaytaradi."""
         with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.execute(
-                """
-                SELECT id, remind_at, message, is_daily FROM reminders
-                WHERE user_id = ? AND is_sent = 0
-                ORDER BY remind_at ASC
-                """,
-                (user_id,),
-            )
+            if category and category.lower() not in ("all", "barchasi", "hammasi"):
+                cat = _normalize_category(category)
+                cursor = conn.execute(
+                    """
+                    SELECT id, remind_at, message, category, is_daily FROM reminders
+                    WHERE user_id = ? AND is_sent = 0 AND category = ?
+                    ORDER BY remind_at ASC
+                    """,
+                    (user_id, cat),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT id, remind_at, message, category, is_daily FROM reminders
+                    WHERE user_id = ? AND is_sent = 0
+                    ORDER BY category ASC, remind_at ASC
+                    """,
+                    (user_id,),
+                )
             rows = cursor.fetchall()
 
         if not rows:
             return "Hozirda faol eslatmalar mavjud emas."
         result = ["Faol eslatmalar ro'yxati:"]
-        for r_id, r_time, r_msg, r_daily in rows:
+        for r_id, r_time, r_msg, r_cat, r_daily in rows:
             tag = "[Har kuni]" if r_daily else "[Bir martalik]"
-            result.append(f"- ID: {r_id} | {tag} {r_time} — {r_msg}")
+            result.append(f"- ID: {r_id} | [{r_cat}] {tag} {r_time} — {r_msg}")
         return "\n".join(result)
 
     def delete_reminder(reminder_id: int) -> str:
@@ -946,6 +1038,46 @@ def create_tools_for_user(
             )
         except Exception as e:
             return f"Akkauntdan video tanlashda xatolik: {e}"
+
+    def analyze_my_youtube_interests(limit_per_section: int = 15) -> str:
+        """Foydalanuvchining YouTube ko'rish tarixi, yoqtirgan videolari va Watch Later ro'yxatini tahlil qilib, eng ko'p ko'riladigan mavzular va shaxsiy tavsiyalar uchun ma'lumot tayyorlaydi."""
+        sections_to_check = [
+            ("history", "Ko'rish tarixi (History)"),
+            ("liked", "Yoqtirilgan videolar (Liked)"),
+            ("watch_later", "Keyinroq ko'rish (Watch Later)"),
+        ]
+        collected_lines = []
+        total_found = 0
+
+        for sec_key, sec_name in sections_to_check:
+            try:
+                _, items = fetch_my_youtube_entries(
+                    section=sec_key, limit=limit_per_section
+                )
+                if items:
+                    total_found += len(items)
+                    collected_lines.append(f"\n--- {sec_name} ({len(items)} ta) ---")
+                    for item in items:
+                        ch = f" [{item['uploader']}]" if item.get("uploader") else ""
+                        collected_lines.append(f"- {item['title']}{ch}")
+            except Exception as sec_err:
+                logging.warning(f"YouTube '{sec_key}' bo'limini o'qishda xato: {sec_err}")
+
+        if total_found == 0:
+            return (
+                "Xatolik: YouTube akkauntingizdan (History, Liked, Watch Later) videolar olinmadi. "
+                "YOUTUBE_COOKIES muddati tugamaganini tekshiring."
+            )
+
+        raw_summary = "\n".join(collected_lines)
+        return (
+            f"Quyida foydalanuvchining YouTube akkauntidan olingan jami {total_found} ta video ro'yxati keltirilgan.\n"
+            f"Vazifa: Ushbu videolar va kanallar nomlariga qarab:\n"
+            f"1) Foydalanuvchi eng ko'p qaysi 3-5 ta mavzu/sohada video va materiallar ko'rayotganini aniqlab, ulushini (%) ko'rsat;\n"
+            f"2) Uning qiziqishlari va faoliyatiga mos qisqa va aniq tahliliy xulosa chiqar;\n"
+            f"3) Aynan shu yo'nalishlar bo'yicha keyingi qadamda nimalarni ko'rish/o'rganish kerakligi haqida 4-5 ta amaliy tavsiya ber.\n"
+            f"{raw_summary}"
+        )
 
     def create_excel_file(filename: str, sheet_title: str, rows_json: str) -> str:
         """Haqiqiy Excel (.xlsx) fayl yaratadi va foydalanuvchiga yuborish uchun tayyorlaydi."""
@@ -1041,6 +1173,7 @@ def create_tools_for_user(
         delete_reminder,
         get_my_youtube_videos,
         download_from_my_youtube,
+        analyze_my_youtube_interests,
         create_excel_file,
         create_word_file,
         create_pdf_file,
@@ -1052,7 +1185,7 @@ def should_enable_custom_tools(text: str) -> bool:
     """So'rov eslatma, fayl yaratish yoki shaxsiy YouTube akkauntga oid ekanligini tekshiradi."""
     lower_text = text.lower()
     if any(b in lower_text for b in BOOK_SEARCH_KEYWORDS) and not any(
-        w in lower_text for w in ("yarat", "tayyorla", "eslat")
+        w in lower_text for w in ("yarat", "tayyorla", "eslat", "tahlil", "taxlil", "tavsiya")
     ):
         return False
 
@@ -1188,30 +1321,40 @@ def format_response_with_sources(response, strict_book_sources: bool = False) ->
     return text
 
 
-# --- 7. Telegram Qo'ng'iroq va Orqa fon Eslatma Tekshiruvchisi ---
-async def make_telegram_call(text: str) -> bool:
-    """CallMeBot API orqali Telegram'dan qo'ng'iroq qilib eslatmani o'qib beradi."""
-    if not TELEGRAM_CALL_USER:
-        return False
+# --- 7. Orqa fon Eslatma va Kundalik Brifing Tekshiruvchisi ---
+def _get_active_reminders_summary(user_id: int) -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            """
+            SELECT id, remind_at, message, category, is_daily FROM reminders
+            WHERE user_id = ? AND is_sent = 0
+            ORDER BY category ASC, remind_at ASC
+            """,
+            (user_id,),
+        )
+        rows = cursor.fetchall()
 
-    clean_msg = text.replace("‘", "'").replace("’", "'").strip()[:240]
-    encoded_text = urllib.parse.quote(clean_msg)
-    encoded_user = urllib.parse.quote(TELEGRAM_CALL_USER)
-
-    url = (
-        f"https://api.callmebot.com/start.php?user={encoded_user}"
-        f"&text={encoded_text}&lang=en-US-Standard-C&rpt=2"
+    if not rows:
+        return "Faol eslatmalar yo‘q."
+    return "\n".join(
+        f"- [{cat}] {r_time} — {r_msg} ({'har kuni' if daily else 'bir martalik'})"
+        for _, r_time, r_msg, cat, daily in rows
     )
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                result = (await resp.text()).strip()
-                logging.info(f"CallMeBot javobi ({resp.status}): {result}")
-                return resp.status == 200
-    except Exception as e:
-        logging.error(f"Telegram qo'ng'iroq qilishda xatolik: {e}")
-        return False
+
+async def generate_daily_briefing_text(user_id: int) -> str:
+    now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M (%A)")
+    reminders_txt = _get_active_reminders_summary(user_id)
+    prompt = (
+        f"Bugun {now_str}. J.A.R.V.I.S. sifatida 'Janob'ga qisqa va aniq ertalabki brifing tayyorla:\n"
+        f"1) Faol eslatmalar:\n{reminders_txt}\n"
+        f"2) Google Search orqali bugungi USD/UZS kursi va O'zbekistondagi soliq/iqtisodiyotga oid 1-2 ta eng muhim yangilikni keltir.\n"
+        f"Matnni ovozga o'qishga qulay va qisqa yoz."
+    )
+    response, _, _ = await send_message_with_fallback(
+        user_id, prompt, use_custom_tools=False
+    )
+    return format_response_with_sources(response) or f"Xayrli tong, Janob.\n\n{reminders_txt}"
 
 
 async def reminder_scheduler():
@@ -1219,23 +1362,22 @@ async def reminder_scheduler():
         try:
             now = datetime.now(LOCAL_TZ)
             now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+            today_str = now.strftime("%Y-%m-%d")
+
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.execute(
                     """
-                    SELECT id, user_id, remind_at, message, is_daily FROM reminders
+                    SELECT id, user_id, remind_at, message, category, is_daily FROM reminders
                     WHERE is_sent = 0 AND remind_at <= ?
                     """,
                     (now_str,),
                 )
                 due_reminders = cursor.fetchall()
 
-                for r_id, user_id, remind_at_str, msg_text, is_daily in due_reminders:
+                for r_id, user_id, remind_at_str, msg_text, category, is_daily in due_reminders:
                     prefix = "Kunlik eslatma" if is_daily else "Rejalashtirilgan eslatma"
-                    alert_text = f"Janob, {prefix.lower()} vaqti keldi: {msg_text}"
+                    alert_text = f"Janob, [{category}] {prefix.lower()} vaqti keldi: {msg_text}"
                     try:
-                        # Telegram qo'ng'iroq qilish (agar TELEGRAM_CALL_USER sozlangan bo'lsa)
-                        await make_telegram_call(alert_text)
-
                         if is_voice_mode_enabled(user_id):
                             voice_bytes = await text_to_speech(alert_text)
                             voice_file = BufferedInputFile(
@@ -1265,6 +1407,41 @@ async def reminder_scheduler():
                         conn.commit()
                     except Exception as send_err:
                         logging.error(f"Eslatma yuborishda xatolik (ID={r_id}): {send_err}")
+
+            # Kundalik ertalabki brifing
+            if (
+                now.hour == BRIEFING_HOUR
+                and now.minute >= BRIEFING_MINUTE
+                and get_last_briefing_date(ALLOWED_USER_ID) != today_str
+            ):
+                set_last_briefing_date(ALLOWED_USER_ID, today_str)
+                try:
+                    briefing_text = await generate_daily_briefing_text(ALLOWED_USER_ID)
+                    if is_voice_mode_enabled(ALLOWED_USER_ID):
+                        voice_bytes = await text_to_speech(briefing_text)
+                        voice_file = BufferedInputFile(
+                            voice_bytes, filename="jarvis_briefing.mp3"
+                        )
+                        await bot.send_voice(
+                            chat_id=ALLOWED_USER_ID,
+                            voice=voice_file,
+                            caption=briefing_text[:1000] if len(briefing_text) <= 1000 else None,
+                            reply_markup=MAIN_MENU_KEYBOARD,
+                        )
+                        if len(briefing_text) > 1000:
+                            await bot.send_message(
+                                chat_id=ALLOWED_USER_ID,
+                                text=briefing_text[:4000],
+                                reply_markup=MAIN_MENU_KEYBOARD,
+                            )
+                    else:
+                        await bot.send_message(
+                            chat_id=ALLOWED_USER_ID,
+                            text=briefing_text[:4000],
+                            reply_markup=MAIN_MENU_KEYBOARD,
+                        )
+                except Exception as br_err:
+                    logging.warning(f"Kundalik brifing yuborishda xato: {br_err}")
 
         except Exception as loop_err:
             logging.error(f"Scheduler siklida xatolik: {loop_err}")
@@ -1298,9 +1475,11 @@ def clean_text_for_tts(text: str) -> str:
     return text.strip()
 
 
-async def text_to_speech(text: str) -> bytes:
+async def text_to_speech(
+    text: str, voice: str = TTS_VOICE, rate: str = "+5%"
+) -> bytes:
     clean_text = clean_text_for_tts(text)
-    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="+5%")
+    communicate = edge_tts.Communicate(clean_text, voice, rate=rate)
     audio_buffer = io.BytesIO()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
@@ -1311,15 +1490,15 @@ async def text_to_speech(text: str) -> bytes:
 async def send_long_message(message: Message, text: str):
     if len(text) > 4000:
         for i in range(0, len(text), 4000):
-            await message.answer(text[i : i + 4000])
+            await message.answer(text[i : i + 4000], reply_markup=MAIN_MENU_KEYBOARD)
     else:
-        await message.answer(text)
+        await message.answer(text, reply_markup=MAIN_MENU_KEYBOARD)
 
 
 async def send_generated_files(message: Message, generated_files: list[tuple[str, bytes]]):
     for file_name, file_bytes in generated_files:
         doc_file = BufferedInputFile(file_bytes, filename=file_name)
-        await message.answer_document(document=doc_file)
+        await message.answer_document(document=doc_file, reply_markup=MAIN_MENU_KEYBOARD)
 
 
 def _format_variants_text(variants: list[dict]) -> str:
@@ -1407,9 +1586,11 @@ async def send_jarvis_reply(message: Message, reply_text: str, force_voice: bool
         voice_file = BufferedInputFile(voice_bytes, filename="jarvis_reply.mp3")
 
         if len(reply_text) <= 1000:
-            await message.answer_voice(voice=voice_file, caption=reply_text)
+            await message.answer_voice(
+                voice=voice_file, caption=reply_text, reply_markup=MAIN_MENU_KEYBOARD
+            )
         else:
-            await message.answer_voice(voice=voice_file)
+            await message.answer_voice(voice=voice_file, reply_markup=MAIN_MENU_KEYBOARD)
             await send_long_message(message, reply_text)
     else:
         await send_long_message(message, reply_text)
@@ -1420,14 +1601,13 @@ async def send_jarvis_reply(message: Message, reply_text: str, force_voice: bool
 async def cmd_start(message: Message):
     user_id = message.from_user.id
     clear_history_in_db(user_id)
+    set_voice_mode(user_id, True)
 
     welcome_text = (
-        "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi to‘liq ishga tushirildi: "
-        "bugungi kun va soat holatidagi jonli ma’lumotlar, Konstitutsiya va qonunchilik (lex.uz), "
-        "rasmiy soliq manbalari (soliq.uz, my.soliq.uz), ishonchli kutubxonalardan kitoblarning audio va PDF shakllarini qidirish, "
-        "YouTube hamda ochiq Telegram kanallaridan qidirish va yuklash "
-        "(O‘zbekiston Respublikasi qonunchiligida taqiqlangan ma’ruza, kitob va kanallar qat’iy filtrlangan holda), "
-        "ovozli aloqa, Telegram qo‘ng‘iroqli eslatmalar hamda Excel, Word, PDF va TXT hujjatlarni tahlil qilish va yaratish tayyor."
+        "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha modullar bilan ishga tushirildi: "
+        "kundalik ertalabki brifing, rus tili va buxgalteriya mashqlari, mavzuli eslatmalar va hujjatga chiqarish, "
+        "YouTube akkaunt tahlili, ochiq Telegram va YouTube qidiruvi/yuklash, "
+        "Konstitutsiya va soliq manbalari, ovozli muloqot hamda hujjat tahlili tayyor."
     )
     save_message_to_db(user_id, "model", welcome_text)
     await send_jarvis_reply(message, welcome_text, force_voice=True)
@@ -1448,7 +1628,72 @@ async def cmd_voice_toggle(message: Message):
         status_text = (
             "Ovozli javob rejimi o‘chirildi, Janob. Endi matnli javoblar rejimiga o‘tdik."
         )
-        await message.answer(status_text)
+        await message.answer(status_text, reply_markup=MAIN_MENU_KEYBOARD)
+
+
+@dp.message(Command("briefing"))
+async def cmd_briefing(message: Message):
+    user_id = message.from_user.id
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    try:
+        briefing_text = await generate_daily_briefing_text(user_id)
+        await send_jarvis_reply(message, briefing_text)
+    except Exception as e:
+        await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
+
+
+@dp.message(Command("rus"))
+async def cmd_russian_lesson(message: Message):
+    user_id = message.from_user.id
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    prompt = (
+        "Boshlang'ich darajada rus tilini o'rganayotgan 'Janob' uchun 1 ta foydali kundalik so'z yoki ibora ber: "
+        "ruscha yozilishi, o'zbekcha talaffuzi, tarjimasi, 1 ta qisqa gap va 1 ta savolli mini-mashq. "
+        "Shuningdek, oxirgi qatorda FAQAT ruscha iborani 'RUS_AUDIO:' belgisidan keyin alohida yoz."
+    )
+    try:
+        response, _, _ = await send_message_with_fallback(
+            user_id, prompt, use_custom_tools=False
+        )
+        raw = response.text or ""
+        ru_phrase = ""
+        if "RUS_AUDIO:" in raw:
+            main_part, ru_part = raw.split("RUS_AUDIO:", 1)
+            reply_text = main_part.strip()
+            ru_phrase = ru_part.strip().splitlines()[0].strip() if ru_part.strip() else ""
+        else:
+            reply_text = raw.strip()
+
+        await send_jarvis_reply(message, reply_text)
+        if ru_phrase:
+            ru_voice = await text_to_speech(ru_phrase, voice=RU_TTS_VOICE, rate="-15%")
+            await message.answer_voice(
+                voice=BufferedInputFile(ru_voice, filename="rus_talaffuz.mp3"),
+                caption=f"🇷🇺 Talaffuz (sekin): {ru_phrase}",
+                reply_markup=MAIN_MENU_KEYBOARD,
+            )
+    except Exception as e:
+        await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
+
+
+@dp.message(Command("buxgalteriya"))
+async def cmd_accounting_drill(message: Message):
+    user_id = message.from_user.id
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    prompt = (
+        "O'zbekiston buxgalteriya hisobi va Soliq kodeksi asosida 'Janob' uchun 1 ta qisqa amaliy mashq ber: "
+        "1) 1 ta buxgalteriya operatsiyasi va uning buxgalteriya provodkasi (Debit/Kredit); "
+        "2) Soliq/QQS jihatidan 1 ta qisqa eslatma; "
+        "3) Oxirida javobni tekshirish uchun 1 ta qisqa savol."
+    )
+    try:
+        response, _, _ = await send_message_with_fallback(
+            user_id, prompt, use_custom_tools=False
+        )
+        reply_text = format_response_with_sources(response)
+        await send_jarvis_reply(message, reply_text)
+    except Exception as e:
+        await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
 
 
 @dp.message(F.document)
@@ -1465,13 +1710,15 @@ async def handle_document(message: Message):
     if not is_docx and not gemini_mime:
         await message.answer(
             f"Uzr so‘rayman, Janob. '{file_name}' fayl formati qo‘llab-quvvatlanmaydi. "
-            "PDF, Word (.docx), TXT, CSV, MD, JSON yoki dastur kodlari (.py, .js, .html) fayllarini yuborishingiz mumkin."
+            "PDF, Word (.docx), TXT, CSV, MD, JSON yoki dastur kodlari (.py, .js, .html) fayllarini yuborishingiz mumkin.",
+            reply_markup=MAIN_MENU_KEYBOARD,
         )
         return
 
     if doc.file_size and doc.file_size > 20 * 1024 * 1024:
         await message.answer(
-            "Janob, fayl hajmi 20 MB dan katta. Telegram cheklovi sababli uni yuklab ololmayman."
+            "Janob, fayl hajmi 20 MB dan katta. Telegram cheklovi sababli uni yuklab ololmayman.",
+            reply_markup=MAIN_MENU_KEYBOARD,
         )
         return
 
@@ -1492,7 +1739,8 @@ async def handle_document(message: Message):
             extracted_text = await asyncio.to_thread(extract_text_from_docx, doc_bytes)
             if not extracted_text.strip():
                 await message.answer(
-                    f"Janob, '{file_name}' hujjati bo‘sh ko‘rinadi yoki undan matn ajratib bo‘lmadi."
+                    f"Janob, '{file_name}' hujjati bo‘sh ko‘rinadi yoki undan matn ajratib bo‘lmadi.",
+                    reply_markup=MAIN_MENU_KEYBOARD,
                 )
                 return
 
@@ -1528,13 +1776,15 @@ async def handle_document(message: Message):
     except Exception as e:
         logging.exception("Hujjat tahlilida xatolik:")
         await message.answer(
-            f"Uzr so‘rayman, Janob. Hujjatni qayta ishlash modulida nosozlik yuz berdi: {e}"
+            f"Uzr so‘rayman, Janob. Hujjatni qayta ishlash modulida nosozlik yuz berdi: {e}",
+            reply_markup=MAIN_MENU_KEYBOARD,
         )
 
 
 @dp.message(F.voice)
 async def handle_voice(message: Message):
     user_id = message.from_user.id
+    set_voice_mode(user_id, True)
     await bot.send_chat_action(chat_id=message.chat.id, action="record_voice")
 
     try:
@@ -1551,13 +1801,15 @@ async def handle_voice(message: Message):
             user_id,
             [
                 audio_part,
-                "Foydalanuvchining ovozli xabarini tingla va unga J.A.R.V.I.S. sifatida javob ber. Agar fayl yaratish yoki YouTube akkauntdan video olish/yuklash so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
+                "Foydalanuvchining ovozli xabarini tingla va unga J.A.R.V.I.S. sifatida qisqa, tabiiy va aniq javob ber. "
+                "Ovozli o'qishga qulay bo'lishi uchun ortiqcha belgilarsiz gapir. "
+                "Agar eslatma qo'yish, fayl yaratish yoki YouTube akkauntdan video olish/tahlil qilish so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
             ],
             use_custom_tools=True,
         )
 
         reply_text = (
-            response.text
+            format_response_with_sources(response)
             or "Kechirasiz, Janob, ovozli xabarni tushunishda muammo yuz berdi."
         )
 
@@ -1575,7 +1827,8 @@ async def handle_voice(message: Message):
     except Exception as e:
         logging.exception("Ovozli xabarni qayta ishlashda xatolik:")
         await message.answer(
-            f"Uzr so‘rayman, Janob. Audio modulida nosozlik yuz berdi: {e}"
+            f"Uzr so‘rayman, Janob. Audio modulida nosozlik yuz berdi: {e}",
+            reply_markup=MAIN_MENU_KEYBOARD,
         )
 
 
@@ -1620,21 +1873,51 @@ async def handle_photo(message: Message):
     except Exception as e:
         logging.exception("Rasm tahlilida xatolik:")
         await message.answer(
-            f"Uzr so‘rayman, Janob. Vizual tahlil modulida nosozlik yuz berdi: {e}"
+            f"Uzr so‘rayman, Janob. Vizual tahlil modulida nosozlik yuz berdi: {e}",
+            reply_markup=MAIN_MENU_KEYBOARD,
         )
 
 
 @dp.message(F.text)
 async def handle_text(message: Message):
     user_id = message.from_user.id
-    text_body = message.text or ""
+    text_body = (message.text or "").strip()
     lower_text = text_body.lower()
+
+    # Menyu tugmalariga tezkor javoblar
+    if text_body == "📋 Eslatmalar":
+        message.text = "Barcha faol eslatmalarimni ko'rsat"
+        text_body = message.text
+        lower_text = text_body.lower()
+    elif text_body == "🔊 Ovoz rejimi":
+        await cmd_voice_toggle(message)
+        return
+    elif text_body == "📊 YouTube tahlil":
+        message.text = "YouTube akkauntimni tahlil qilib, qaysi mavzuda ko'p video ko'rayotganimga qarab tavsiyalar ber"
+        text_body = message.text
+        lower_text = text_body.lower()
+    elif text_body == "🌅 Brifing":
+        await cmd_briefing(message)
+        return
+    elif text_body == "🇷🇺 Rus tili":
+        await cmd_russian_lesson(message)
+        return
+    elif text_body == "📒 Buxgalteriya":
+        await cmd_accounting_drill(message)
+        return
+    elif text_body == "🧹 Xotirani tozalash":
+        clear_history_in_db(user_id)
+        await message.answer(
+            "Suhbat xotirasi tozalandi, Janob.", reply_markup=MAIN_MENU_KEYBOARD
+        )
+        return
 
     # 0. O'zbekiston Respublikasida taqiqlangan ma'ruzalar, kitoblar, ekstremistik oqimlar va manbalarni bloklash
     if is_prohibited_uzb_content(text_body):
         await message.answer(
             "Uzr so‘rayman, Janob. O‘zbekiston Respublikasi qonunchiligida taqiqlangan "
-            "ma’ruzalar, kitoblar, ekstremistik oqimlar yoki bloklangan manbalarni qidira olmayman hamda yuklab bera olmayman."
+            "ma’ruzalar, kitoblar, ekstremistik oqimlar yoki bloklangan manbalarni qidira olmayman hamda yuklab bera olmayman.",
+            reply_markup=MAIN_MENU_KEYBOARD,
         )
         return
 
@@ -1674,7 +1957,9 @@ async def handle_text(message: Message):
                     await send_jarvis_reply(message, reply_text)
                     return
             except PermissionError as pe:
-                await message.answer(f"Uzr so‘rayman, Janob. {pe}")
+                await message.answer(
+                    f"Uzr so‘rayman, Janob. {pe}", reply_markup=MAIN_MENU_KEYBOARD
+                )
                 return
             except Exception as tg_err:
                 logging.warning(f"Ochiq Telegram kanalini o'qishda xatolik: {tg_err}")
@@ -1695,7 +1980,9 @@ async def handle_text(message: Message):
             save_message_to_db(user_id, "model", reply_text)
             await send_jarvis_reply(message, reply_text)
         except Exception as e:
-            await message.answer(f"Uzr so‘rayman, Janob. {e}")
+            await message.answer(
+                f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD
+            )
         return
 
     # 2. Kitob qidiruvini aniqlash (ishonchli manbalardan PDF/elektron yoki audiokitob)
@@ -1704,10 +1991,23 @@ async def handle_text(message: Message):
         a in lower_text for a in ("audio", "mp3", "ovoz", "audiokitob", "eshit")
     )
 
-    # 3. Shaxsiy YouTube akkaunt so'rovlarini aniqlash
+    # 3. Shaxsiy YouTube akkaunt so'rovlarini va tahlilini aniqlash
     is_my_yt_query = any(k in lower_text for k in MY_YT_KEYWORDS) and any(
         w in lower_text
-        for w in ("youtube", "yutub", "yutube", "video", "ro'yxat", "royxat", "yukl", "tort")
+        for w in (
+            "youtube",
+            "yutub",
+            "yutube",
+            "video",
+            "fayl",
+            "ro'yxat",
+            "royxat",
+            "yukl",
+            "tort",
+            "tahlil",
+            "taxlil",
+            "tavsiya",
+        )
     )
 
     # 4. Faqat aniq YouTube havolasi yoki media/audiokitob yuklash so'rovi bo'lsa yt-dlp ga yuborish
@@ -1744,11 +2044,11 @@ async def handle_text(message: Message):
             )
             save_message_to_db(user_id, "user", text_body)
             save_message_to_db(user_id, "model", log_summary)
-        except Exception as e:
+        except Exception:
             logging.exception("YouTube yuklashda xatolik:")
         return
 
-    # 5. Bugungi kun va soat holatidagi jonli ma'lumotlar, ishonchli kitoblar (PDF/audio), rasmiy soliq va huquqiy saytlar, eslatmalar, hujjatlar
+    # 5. Bugungi kun va soat holatidagi jonli ma'lumotlar, ishonchli kitoblar (PDF/audio), rasmiy soliq va huquqiy saytlar, eslatmalar, hujjatlar, YouTube tahlili
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
     try:
@@ -1802,7 +2102,7 @@ async def handle_text(message: Message):
     except Exception as e:
         logging.exception("Matn so'rovida xatolik:")
         await message.answer(
-            f"Uzr so‘rayman, Janob. {e}"
+            f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD
         )
 
 
@@ -1830,4 +2130,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
