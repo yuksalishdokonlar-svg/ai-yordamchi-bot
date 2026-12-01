@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict
+from urllib.parse import quote_plus, unquote, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -43,6 +44,7 @@ ALLOWED_USER_ID_RAW = os.getenv("ALLOWED_USER_ID")
 TIMEZONE_STR = os.getenv("TIMEZONE", "Asia/Tashkent")
 BRIEFING_HOUR = int(os.getenv("BRIEFING_HOUR", "8"))
 BRIEFING_MINUTE = int(os.getenv("BRIEFING_MINUTE", "0"))
+YT_WATCH_INTERVAL_SEC = int(os.getenv("YT_WATCH_INTERVAL_SEC", "3600"))
 
 API_KEYS_POOL: list[str] = []
 for k in (GEMINI_API_KEYS_RAW or "").split(","):
@@ -69,10 +71,15 @@ Qoidalar:
 - Javoblarni qisqa, lo'nda va texnik jihatdan aniq ber.
 - Ovozli javoblar uchun ortiqcha belgilar (*, #, _) ishlatma, chunki matn ovozga o'giriladi.
 - HECH QACHON 'bir zum kuting, hozir qidirib topaman' deb kutishga undovchi javob yozma; ma'lumotni darhol ber yoki topilmasa ochiq ayt.
-- Jonli ma'lumotlar (bugungi ob-havo, yangiliklar, valyuta kurslari, sport natijalari, hozirgi soat/sana holatidagi voqealar) so'ralganda Google Search natijalariga tayanib eng so'nggi faktlarni keltir.
-- Agar foydalanuvchi biror kitobning PDF, elektron yoki audio (audiokitob) shaklini topib berishni so'rasa, FAQAT ishonchli va taqiqlanmagan kutubxona/manbalardan (ziyouz.com, kitobxon.com, mutolaa.com, library.ziyonet.uz, archive.org, gutenberg.org) olingan haqiqiy havolalar va ma'lumotlarni keltir. Shubhali yoki taqiqlangan saytlardan foydalanma.
+- HAR QANDAY SAVOL (texnik, ilmiy, dasturlash, buxgalteriya, soliq, huquq, kundalik yoki jonli yangiliklar) so'ralganda Google Search natijalariga tayangan holda aniq, faktlarga asoslangan va isbotlangan manbalar bilan javob ber. Taxmin yoki asossiz ma'lumot yozma; biror fakt tasdiqlanmagan bo'lsa buni ochiq ayt.
+- Agar foydalanuvchi biror kitobning PDF, elektron yoki audio (audiokitob) shaklini topib berishni so'rasa, FAQAT ishonchli va taqiqlanmagan ochiq kutubxona/manbalardan (ziyouz.com, kitobxon.com, mutolaa.com, library.ziyonet.uz, archive.org, gutenberg.org, lex.uz) olingan haqiqiy havolalar va ma'lumotlarni keltir. Shubhali yoki taqiqlangan saytlardan foydalanma.
 - Agar foydalanuvchi O'zbekiston Respublikasi Konstitutsiyasi, qonunlar, kodekslar, farmon yoki qarorlar haqida so'rasa, birinchi navbatda rasmiy huquqiy manbalardan (lex.uz, parliament.gov.uz) aniq modda raqamlari, qabul qilingan sanalar va havolalar bilan keltir.
-- Agar foydalanuvchi soliq, QQS, foyda solig'i, hisobotlar yoki soliq qonunchiligi bo'yicha yangilik/ma'lumot so'rasa, birinchi navbatda O'zbekistonning rasmiy soliq saytlaridan (soliq.uz, my.soliq.uz, new.soliqservis.uz, lex.uz) eng so'nggi ma'lumotlarni olib, aniq sanalar va havolalar bilan keltir.
+- Agar foydalanuvchi buxgalteriya hisobi, BHMS, soliq, QQS, foyda solig'i, daromad solig'i, hisobotlar yoki soliq qonunchiligi bo'yicha savol bersa, FAQAT isbotlangan rasmiy manbalarga (lex.uz, soliq.uz, my.soliq.uz, new.soliqservis.uz, parliament.gov.uz) tayangan holda aniq modda/BHMS raqamlari, hisob schyotlari (Debit/Kredit), sanalar va havolalar bilan javob ber.
+- Agar foydalanuvchi rasm yoki video ko'rinishida HAR QANDAY muammoni (buxgalteriya/hisobot/provodka, dastur kodi/xatosi, kompyuter/telefon nosozligi, hujjat yoki o'quv topshirig'i) yuborsa:
+  1) Rasm/videodagi holat, matn, raqamlar yoki xato xabarini aniq o'qi;
+  2) Muammoning asl sababini tahlil qil;
+  3) To'g'ri yechimni (kod, provodka, formula yoki javobni) ko'rsat;
+  4) Xatoni bosqichma-bosqich to'g'irlash yo'lini aniq va tushunarli ayt.
 - Agar foydalanuvchi ochiq Telegram kanallari (t.me/... yoki @username) yoki Telegram'dagi ma'lumotlarni topishni so'rasa, Google Search (site:t.me) natijalaridan foydalanib haqiqiy ochiq Telegram kanallari va postlarining t.me havolalarini ro'yxat qilib ber.
 - QAT'IY XAVFSIZLIK QOIDASI: O'zbekiston Respublikasi qonunchiligida taqiqlangan ekstremistik, terroristik, radikal va aqidaparastlik g'oyalarini targ'ib qiluvchi ma'ruzalar, kitoblar, adabiyotlar, tashkilotlar, kanallar va videolarni HECH QACHON qidirmagin, topmagin, tavsiya qilmagin va yuklab bermagin.
 - Hujjatlar (PDF, Word yoki matnli fayllar) yuborilganda ularning asosiy mazmuni, raqamlar va muhim xulosalarini tizimli ravishda chiqar.
@@ -114,14 +121,25 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
-# Ishonchli kitob manbalari
+# Ishonchli ochiq kitob va rasmiy hujjat manbalari
 TRUSTED_BOOK_SITES = (
     "ziyouz.com",
+    "n.ziyouz.com",
     "kitobxon.com",
     "mutolaa.com",
     "library.ziyonet.uz",
     "archive.org",
     "gutenberg.org",
+    "lex.uz",
+)
+
+# Rasmiy buxgalteriya, soliq va huquqiy manbalar
+TRUSTED_ACCOUNTING_TAX_SITES = (
+    "lex.uz",
+    "soliq.uz",
+    "my.soliq.uz",
+    "new.soliqservis.uz",
+    "parliament.gov.uz",
 )
 
 # Eslatma rejimini aniqlash uchun kalit so'zlar
@@ -179,8 +197,8 @@ BOOK_SEARCH_KEYWORDS = (
     "darslik",
     "qo'llanma",
     "qollanma",
-    "farmat",
-    "format",
+    "kodeks",
+    "konstitutsiya",
 )
 
 # Shaxsiy YouTube akkaunt ma'lumotlari kalit so'zlari
@@ -217,8 +235,17 @@ TELEGRAM_SEARCH_KEYWORDS = (
     "kanallardan",
 )
 
-# Soliq sohasiga oid kalit so'zlar
+# Buxgalteriya va soliq sohasiga oid kalit so'zlar
 TAX_DOMAIN_KEYWORDS = (
+    "buxgalter",
+    "bugalter",
+    "provodka",
+    "debit",
+    "kredit",
+    "schyot",
+    "bhms",
+    "saldo",
+    "faktura",
     "soliq",
     "qqs",
     "foyda solig",
@@ -228,6 +255,9 @@ TAX_DOMAIN_KEYWORDS = (
     "didox",
     "hisobot",
     "stavka",
+    "aylanma",
+    "asosiy vosita",
+    "amortizatsiya",
 )
 
 # Konstitutsiya va huquqiy-me'yoriy manbalarga oid kalit so'zlar
@@ -431,6 +461,29 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS seen_yt_items (
+                item_key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                notified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS russian_progress (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                lesson_num INTEGER NOT NULL,
+                level_name TEXT NOT NULL,
+                phrase TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         for sql_alter in (
             "ALTER TABLE reminders ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reminders ADD COLUMN category TEXT NOT NULL DEFAULT 'umumiy'",
@@ -494,6 +547,92 @@ def set_last_briefing_date(user_id: int, date_str: str):
         conn.commit()
 
 
+def get_next_russian_lesson_state(user_id: int) -> tuple[int, str, str, list[str]]:
+    """Foydalanuvchining rus tili bo'yicha keyingi dars raqami, bosqichi va avvalgi so'zlarini qaytaradi."""
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(lesson_num), 0) FROM russian_progress WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        next_num = (int(row[0]) if row else 0) + 1
+
+        prev_rows = conn.execute(
+            """
+            SELECT phrase FROM russian_progress
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 25
+            """,
+            (user_id,),
+        ).fetchall()
+        prev_phrases = [r[0] for r in prev_rows if r[0]]
+
+    if next_num <= 5:
+        level_name = "1-bosqich (Boshlang'ich: asosiy so'zlar va salomlashish)"
+        stage_goal = (
+            "Eng sodda, har kuni ishlatiladigan 1 ta asosiy ruscha so'z yoki 2-3 so'zli ibora ber. "
+            "1 ta juda qisqa gap va 1 ta oson tanlovli (A/B) mashq tuz."
+        )
+    elif next_num <= 15:
+        level_name = "2-bosqich (Kundalik muloqot: savol-javob, vaqt, do'kon va ko'cha)"
+        stage_goal = (
+            "Kundalik hayotda kerak bo'ladigan 1 ta yangi ibora va unga bog'liq 2 ta qo'shimcha so'z ber. "
+            "2 qatorli qisqa mini-dialog va 1 ta bo'sh joyni to'ldirish mashqini tuz."
+        )
+    elif next_num <= 30:
+        level_name = "3-bosqich (O'rta boshlang'ich: fe'l zamonlari va ish suhbatlari)"
+        stage_goal = (
+            "Fe'l zamonlari (hozirgi, o'tgan yoki kelasi zamon) ishtirokidagi 1 ta amaliy ibora ber. "
+            "O'zbekchadan ruschaga tarjima qilish uchun 2 ta qisqa gapdan iborat mashq tuz."
+        )
+    else:
+        level_name = "4-bosqich (Erkin muloqot: kelishiklar va murakkab gaplar)"
+        stage_goal = (
+            "Kelishik qo'shimchalari (падежи) to'g'ri ishlatilgan jonli nutq iborasini ber. "
+            "Kichik vaziyatli topshiriq va 2 ta murakkabroq amaliy mashq tuz."
+        )
+
+    return next_num, level_name, stage_goal, prev_phrases
+
+
+def save_russian_progress(user_id: int, lesson_num: int, level_name: str, phrase: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO russian_progress (user_id, lesson_num, level_name, phrase)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, lesson_num, level_name, phrase[:200]),
+        )
+        conn.commit()
+
+
+def has_seen_yt_count() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM seen_yt_items").fetchone()
+        return int(row[0]) if row else 0
+
+
+def is_yt_item_seen(item_key: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM seen_yt_items WHERE item_key = ?", (item_key,)
+        ).fetchone()
+        return bool(row)
+
+
+def mark_yt_item_seen(item_key: str, kind: str, title: str, channel: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO seen_yt_items (item_key, kind, title, channel)
+            VALUES (?, ?, ?, ?)
+            """,
+            (item_key, kind, title[:200], channel[:120]),
+        )
+        conn.commit()
+
+
 def save_message_to_db(user_id: int, role: str, text: str):
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -530,7 +669,7 @@ def clear_history_in_db(user_id: int):
         conn.commit()
 
 
-# --- 5. Markaziy Bank (CBU) Valyuta Kurslari, Taqiqlangan Kontent Filtri, Ochiq Telegram va YouTube ---
+# --- 5. Markaziy Bank (CBU) Valyuta Kurslari, Taqiqlangan Kontent Filtri, Ishonchli PDF Kitob Yuklash va YouTube ---
 async def fetch_cbu_currency_rates(query: str) -> str | None:
     """O'zbekiston Markaziy banki (cbu.uz) rasmiy API dan jonli valyuta kurslarini oladi."""
     url = "https://cbu.uz/uz/arkhiv-kursov-valyut/json/"
@@ -591,6 +730,198 @@ def is_prohibited_uzb_content(
         return True
 
     return False
+
+
+def _is_trusted_book_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in TRUSTED_BOOK_SITES)
+
+
+def _extract_book_search_title(raw_text: str) -> str:
+    cleaned = re.sub(
+        r"\b(jarvis|menga|kitob|kitobni|kitobini|asar|asarini|roman|romanini|qissa|qissasini|darslik|qo'llanma|qollanma|pdf|farmat|format|farmatda|formatda|holatda|holatida|ko'rinishda|korinishda|yuklab|yukla|yuklaver|tortib|tort|skachat|topib|top|ber|bersang|bersinda|ishonchli|ochiq|manbadan|manbalardan|elektron|fayl|qilib)\b",
+        " ",
+        raw_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -.,!?\"'")
+    return cleaned or raw_text.strip()
+
+
+async def _try_download_direct_pdf(
+    session: aiohttp.ClientSession, url: str, max_bytes: int = 48 * 1024 * 1024
+) -> tuple[bytes | None, str | None]:
+    """Berilgan URL dan haqiqiy PDF baytlarini yuklaydi (yoki sahifa ichidagi birinchi .pdf havolani topib yuklaydi)."""
+    if is_prohibited_uzb_content(url):
+        return None, None
+
+    try:
+        async with session.get(
+            url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=25)
+        ) as resp:
+            if resp.status != 200:
+                return None, None
+            final_url = str(resp.url)
+            if is_prohibited_uzb_content(final_url):
+                return None, None
+
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = await resp.content.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None, final_url
+
+            if raw.startswith(b"%PDF") or "application/pdf" in ctype or final_url.lower().endswith(".pdf"):
+                if raw.startswith(b"%PDF"):
+                    return raw, final_url
+
+            if "text/html" in ctype and _is_trusted_book_url(final_url):
+                html_text = raw.decode("utf-8", errors="ignore")
+                pdf_links = re.findall(
+                    r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+                    html_text,
+                    flags=re.IGNORECASE,
+                )
+                for rel_link in pdf_links[:4]:
+                    abs_pdf_url = urljoin(final_url, html.unescape(rel_link))
+                    if is_prohibited_uzb_content(abs_pdf_url):
+                        continue
+                    try:
+                        async with session.get(
+                            abs_pdf_url,
+                            allow_redirects=True,
+                            timeout=aiohttp.ClientTimeout(total=25),
+                        ) as pdf_resp:
+                            if pdf_resp.status == 200:
+                                pdf_data = await pdf_resp.content.read(max_bytes + 1)
+                                if len(pdf_data) <= max_bytes and pdf_data.startswith(b"%PDF"):
+                                    return pdf_data, str(pdf_resp.url)
+                    except Exception:
+                        continue
+    except Exception as e:
+        logging.warning(f"PDF havolasini yuklashda xato ({url}): {e}")
+
+    return None, None
+
+
+async def _search_archive_org_pdf(
+    session: aiohttp.ClientSession, book_title: str
+) -> list[tuple[str, str]]:
+    """Archive.org ochiq elektron kutubxonasidan PDF fayl havolalarini qidiradi."""
+    api_url = (
+        "https://archive.org/advancedsearch.php?"
+        f"q={quote_plus(book_title + ' AND mediatype:texts')}"
+        "&fl[]=identifier,title&rows=4&page=1&output=json"
+    )
+    results: list[tuple[str, str]] = []
+    try:
+        async with session.get(api_url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+            if resp.status != 200:
+                return results
+            data = await resp.json()
+        docs = data.get("response", {}).get("docs", [])
+        for doc in docs:
+            ident = doc.get("identifier")
+            title = doc.get("title") or ident or book_title
+            if not ident or is_prohibited_uzb_content(f"{title} {ident}"):
+                continue
+            meta_url = f"https://archive.org/metadata/{ident}/files"
+            async with session.get(meta_url, timeout=aiohttp.ClientTimeout(total=10)) as m_resp:
+                if m_resp.status != 200:
+                    continue
+                m_data = await m_resp.json()
+            for f in m_data.get("result", []):
+                fname = f.get("name") or ""
+                if fname.lower().endswith(".pdf"):
+                    dl_url = f"https://archive.org/download/{ident}/{quote_plus(fname)}"
+                    results.append((str(title), dl_url))
+                    break
+    except Exception as e:
+        logging.warning(f"Archive.org PDF qidiruvida xato: {e}")
+    return results
+
+
+async def fetch_trusted_open_book_pdf(
+    user_id: int, raw_query: str
+) -> tuple[bytes | None, str, str, list[str]]:
+    """Ishonchli ochiq kutubxonalardan kitobni PDF holatda qidiradi va haqiqiy PDF fayl baytlarini qaytaradi."""
+    book_title = _extract_book_search_title(raw_query)
+    if is_prohibited_uzb_content(book_title):
+        raise PermissionError(
+            "O‘zbekiston Respublikasi qonunchiligida taqiqlangan adabiyotlarni qidira olmayman."
+        )
+
+    trusted_filter = " OR ".join(f"site:{s}" for s in TRUSTED_BOOK_SITES)
+    prompt = (
+        f"Faqat ishonchli ochiq elektron kutubxonalardan ({trusted_filter}) "
+        f"'{book_title}' kitobi/hujjati haqida aniq ma'lumot (muallifi, qisqa tavsifi) "
+        f"va to'g'ridan-to'g'ri PDF yoki kitob sahifasi havolalarini keltir."
+    )
+
+    response, _, _ = await send_message_with_fallback(
+        user_id, prompt, use_custom_tools=False, enable_google_search=True
+    )
+
+    summary_text = (response.text or "").strip()
+    candidate_urls: list[str] = []
+    source_lines: list[str] = []
+
+    try:
+        candidate = response.candidates[0]
+        metadata = getattr(candidate, "grounding_metadata", None)
+        chunks = getattr(metadata, "grounding_chunks", None) if metadata else None
+        if chunks:
+            for chunk in chunks:
+                web_info = getattr(chunk, "web", None)
+                uri = getattr(web_info, "uri", None) if web_info else None
+                title = (getattr(web_info, "title", None) if web_info else None) or "Manba"
+                if not uri or is_prohibited_uzb_content(title, uri):
+                    continue
+                if _is_trusted_book_url(uri) and uri not in candidate_urls:
+                    candidate_urls.append(uri)
+                    source_lines.append(f"• {title}: {uri}")
+    except Exception:
+        pass
+
+    for u in re.findall(r"https?://[^\s\)\]>\"']+", summary_text):
+        u_clean = u.rstrip(".,;:!?")
+        if _is_trusted_book_url(u_clean) and u_clean not in candidate_urls:
+            candidate_urls.append(u_clean)
+            source_lines.append(f"• Manba: {u_clean}")
+
+    # .pdf bilan tugaydigan havolalarni birinchi o'ringa qo'yamiz
+    candidate_urls.sort(key=lambda u: 0 if ".pdf" in u.lower() else 1)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    pdf_bytes: bytes | None = None
+    downloaded_from: str = ""
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for url in candidate_urls[:6]:
+            data, final_pdf_url = await _try_download_direct_pdf(session, url)
+            if data:
+                pdf_bytes = data
+                downloaded_from = final_pdf_url or url
+                if downloaded_from not in "\n".join(source_lines):
+                    source_lines.insert(0, f"• PDF manba: {downloaded_from}")
+                break
+
+        if not pdf_bytes:
+            archive_hits = await _search_archive_org_pdf(session, book_title)
+            for arch_title, arch_url in archive_hits[:3]:
+                data, final_pdf_url = await _try_download_direct_pdf(session, arch_url)
+                if data:
+                    pdf_bytes = data
+                    downloaded_from = final_pdf_url or arch_url
+                    source_lines.insert(0, f"• Archive.org ({arch_title}): {downloaded_from}")
+                    break
+
+    safe_pdf_name = _safe_filename(book_title[:60], ".pdf")
+    return pdf_bytes, safe_pdf_name, summary_text, source_lines[:4]
 
 
 async def fetch_public_telegram_channel_posts(
@@ -727,7 +1058,7 @@ def _resolve_yt_account_feed(section: str) -> tuple[str, str]:
 def fetch_my_youtube_entries(
     section: str = "watch_later", limit: int = 10
 ) -> tuple[str, list[dict]]:
-    """Foydalanuvchining shaxsiy YouTube akkauntidagi videolar ro'yxatini qaytaradi."""
+    """Foydalanuvchining shaxsiy YouTube akkauntidagi videolar va jonli efirlar ro'yxatini qaytaradi."""
     feed_target, feed_label = _resolve_yt_account_feed(section)
     limit = max(1, min(int(limit), 25))
 
@@ -774,18 +1105,65 @@ def fetch_my_youtube_entries(
             else:
                 url = ""
 
+            live_status = (entry.get("live_status") or "").lower()
+            is_live = bool(entry.get("is_live")) or live_status in (
+                "is_live",
+                "live",
+            )
+
             results.append(
                 {
                     "index": len(results) + 1,
+                    "id": vid_id,
                     "title": title,
                     "uploader": uploader,
                     "url": url,
+                    "is_live": is_live,
                 }
             )
             if len(results) >= limit:
                 break
 
         return feed_label, results
+
+
+def scan_subscriptions_for_new_and_live(limit: int = 12) -> dict:
+    """Obunalardagi yangi videolar va jonli translyatsiyalarni aniqlaydi."""
+    if not os.getenv("YOUTUBE_COOKIES", "").strip():
+        return {"new_videos": [], "live_streams": []}
+
+    _, sub_items = fetch_my_youtube_entries(section="subscriptions", limit=limit)
+    first_run = has_seen_yt_count() == 0
+
+    new_videos = []
+    live_streams = []
+
+    for item in sub_items:
+        vid_id = item.get("id") or item.get("url") or item.get("title")
+        if not vid_id:
+            continue
+        title = item.get("title") or "Nomsiz video"
+        uploader = item.get("uploader") or "Noma'lum kanal"
+        url = item.get("url") or ""
+        is_live = bool(item.get("is_live"))
+
+        if is_live:
+            live_key = f"live:{vid_id}"
+            if not is_yt_item_seen(live_key):
+                mark_yt_item_seen(live_key, "live", title, uploader)
+                live_streams.append(
+                    {"title": title, "uploader": uploader, "url": url}
+                )
+        else:
+            vid_key = f"video:{vid_id}"
+            if not is_yt_item_seen(vid_key):
+                mark_yt_item_seen(vid_key, "video", title, uploader)
+                if not first_run:
+                    new_videos.append(
+                        {"title": title, "uploader": uploader, "url": url}
+                    )
+
+    return {"new_videos": new_videos[:4], "live_streams": live_streams[:4]}
 
 
 def download_youtube_media(
@@ -941,6 +1319,40 @@ def _normalize_category(category: str | None) -> str:
     return "umumiy"
 
 
+def _build_pdf_bytes_from_text(title: str, content: str) -> bytes:
+    replacements = {
+        "‘": "'",
+        "’": "'",
+        "“": '"',
+        "”": '"',
+        "—": "-",
+        "–": "-",
+        "…": "...",
+        "ʻ": "'",
+        "ʼ": "'",
+    }
+    clean_title = title or ""
+    clean_content = content or ""
+    for k, v in replacements.items():
+        clean_title = clean_title.replace(k, v)
+        clean_content = clean_content.replace(k, v)
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=15)
+
+    if clean_title:
+        pdf.set_font("Helvetica", style="B", size=16)
+        safe_title = clean_title.encode("latin-1", "replace").decode("latin-1")
+        pdf.multi_cell(0, 10, text=safe_title)
+        pdf.ln(4)
+
+    pdf.set_font("Helvetica", size=12)
+    safe_body = clean_content.encode("latin-1", "replace").decode("latin-1")
+    pdf.multi_cell(0, 8, text=safe_body)
+    return bytes(pdf.output())
+
+
 def create_tools_for_user(
     user_id: int,
     generated_files: list,
@@ -1053,8 +1465,9 @@ def create_tools_for_user(
             lines = [f"YouTube akkauntingiz — {feed_label} (oxirgi {len(items)} ta):"]
             for item in items:
                 channel_part = f" ({item['uploader']})" if item["uploader"] else ""
+                live_tag = " [JONLI EFIR]" if item.get("is_live") else ""
                 lines.append(
-                    f"{item['index']}. {item['title']}{channel_part}\n   Havola: {item['url']}"
+                    f"{item['index']}. {item['title']}{channel_part}{live_tag}\n   Havola: {item['url']}"
                 )
             return "\n".join(lines)
         except Exception as e:
@@ -1174,36 +1587,7 @@ def create_tools_for_user(
     def create_pdf_file(filename: str, title: str, content: str) -> str:
         """Haqiqiy PDF (.pdf) hujjat yaratadi va foydalanuvchiga yuborish uchun tayyorlaydi."""
         try:
-            replacements = {
-                "‘": "'",
-                "’": "'",
-                "“": '"',
-                "”": '"',
-                "—": "-",
-                "–": "-",
-                "…": "...",
-            }
-            clean_title = title or ""
-            clean_content = content or ""
-            for k, v in replacements.items():
-                clean_title = clean_title.replace(k, v)
-                clean_content = clean_content.replace(k, v)
-
-            pdf = FPDF()
-            pdf.add_page()
-            pdf.set_auto_page_break(auto=True, margin=15)
-
-            if clean_title:
-                pdf.set_font("Helvetica", style="B", size=16)
-                safe_title = clean_title.encode("latin-1", "replace").decode("latin-1")
-                pdf.multi_cell(0, 10, text=safe_title)
-                pdf.ln(4)
-
-            pdf.set_font("Helvetica", size=12)
-            safe_body = clean_content.encode("latin-1", "replace").decode("latin-1")
-            pdf.multi_cell(0, 8, text=safe_body)
-
-            pdf_bytes = bytes(pdf.output())
+            pdf_bytes = _build_pdf_bytes_from_text(title, content)
             safe_name = _safe_filename(filename, ".pdf")
             generated_files.append((safe_name, pdf_bytes))
             return f"PDF fayl '{safe_name}' muvaffaqiyatli yaratildi va yuborish navbatiga qo'shildi."
@@ -1363,7 +1747,11 @@ async def send_message_with_fallback(
     raise last_error
 
 
-def format_response_with_sources(response, strict_book_sources: bool = False) -> str:
+def format_response_with_sources(
+    response,
+    strict_book_sources: bool = False,
+    strict_official_sources: bool = False,
+) -> str:
     """Gemini javobiga ishonchli va taqiqlanmagan Google Search manbalari (havolalar) ni qo'shadi."""
     text = response.text or ""
     if is_prohibited_uzb_content(text):
@@ -1388,8 +1776,10 @@ def format_response_with_sources(response, strict_book_sources: bool = False) ->
                     continue
                 if is_prohibited_uzb_content(title, uri):
                     continue
-                if strict_book_sources and not any(
-                    dom in uri.lower() for dom in TRUSTED_BOOK_SITES
+                if strict_book_sources and not _is_trusted_book_url(uri):
+                    continue
+                if strict_official_sources and not any(
+                    dom in uri.lower() for dom in TRUSTED_ACCOUNTING_TAX_SITES
                 ):
                     continue
 
@@ -1399,11 +1789,21 @@ def format_response_with_sources(response, strict_book_sources: bool = False) ->
                     break
 
             if sources:
-                text += "\n\nIshonchli manbalar:\n" + "\n".join(sources)
+                header_label = (
+                    "Tasdiqlangan rasmiy manbalar"
+                    if strict_official_sources
+                    else "Isbotlangan manbalar"
+                )
+                text += f"\n\n{header_label}:\n" + "\n".join(sources)
             elif strict_book_sources:
                 text += (
-                    "\n\nEslatma: Faqat tasdiqlangan kutubxona manbalari "
-                    "(ziyouz.com, kitobxon.com, mutolaa.com, library.ziyonet.uz, archive.org, gutenberg.org) tekshirildi."
+                    "\n\nEslatma: Faqat tasdiqlangan ochiq kutubxona manbalari "
+                    "(ziyouz.com, kitobxon.com, mutolaa.com, library.ziyonet.uz, archive.org, gutenberg.org, lex.uz) tekshirildi."
+                )
+            elif strict_official_sources:
+                text += (
+                    "\n\nEslatma: Javob rasmiy me'yoriy-huquqiy va soliq manbalari "
+                    "(lex.uz, soliq.uz, my.soliq.uz, new.soliqservis.uz, parliament.gov.uz) asosida tekshirildi."
                 )
     except Exception:
         pass
@@ -1411,7 +1811,7 @@ def format_response_with_sources(response, strict_book_sources: bool = False) ->
     return text
 
 
-# --- 7. Orqa fon Eslatma va Kundalik Brifing Tekshiruvchisi ---
+# --- 7. Orqa fon Eslatma, Kundalik Brifing va YouTube Obuna/Jonli Efir Nazoratchisi ---
 def _get_active_reminders_summary(user_id: int) -> str:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.execute(
@@ -1435,6 +1835,7 @@ def _get_active_reminders_summary(user_id: int) -> str:
 async def generate_daily_briefing_text(user_id: int) -> str:
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M (%A)")
     reminders_txt = _get_active_reminders_summary(user_id)
+    lesson_num, level_name, _, _ = get_next_russian_lesson_state(user_id)
     cbu_usd = ""
     try:
         cbu_usd = await fetch_cbu_currency_rates("dollar") or ""
@@ -1445,13 +1846,95 @@ async def generate_daily_briefing_text(user_id: int) -> str:
         f"Bugun {now_str}. J.A.R.V.I.S. sifatida 'Janob'ga qisqa va aniq ertalabki brifing tayyorla:\n"
         f"1) Faol eslatmalar:\n{reminders_txt}\n"
         f"2) Valyuta ma'lumoti:\n{cbu_usd or 'Markaziy bank kursini keltir.'}\n"
-        f"3) O'zbekistondagi soliq/iqtisodiyotga oid 1-2 ta foydali fikr ber.\n"
+        f"3) Rus tili o'rganish bo'yicha navbatdagi #{lesson_num}-dars ({level_name}) uchun 1 ta qisqa ruscha ibora va tarjimasini eslat;\n"
+        f"4) O'zbekistondagi soliq/buxgalteriya/iqtisodiyotga oid 1 ta foydali fikr ber.\n"
         f"Matnni ovozga o'qishga qulay va qisqa yoz."
     )
     response, _, _ = await send_message_with_fallback(
         user_id, prompt, use_custom_tools=False, enable_google_search=False
     )
     return format_response_with_sources(response) or f"Xayrli tong, Janob.\n\n{reminders_txt}"
+
+
+async def analyze_and_notify_yt_updates(user_id: int, scan_result: dict):
+    """Obunalardagi yangi videolar va jonli translyatsiyalarni tahlil qilib, foydalanuvchiga xabar/ovoz yuboradi."""
+    new_videos = scan_result.get("new_videos") or []
+    live_streams = scan_result.get("live_streams") or []
+    if not new_videos and not live_streams:
+        return
+
+    raw_items = []
+    for lv in live_streams:
+        raw_items.append(
+            f"[JONLI TRANSLYATSIYA] Kanal: {lv['uploader']} | Mavzu: {lv['title']} | Havola: {lv['url']}"
+        )
+    for nv in new_videos:
+        raw_items.append(
+            f"[YANGI VIDEO] Kanal: {nv['uploader']} | Mavzu: {nv['title']} | Havola: {nv['url']}"
+        )
+
+    prompt = (
+        "J.A.R.V.I.S. sifatida 'Janob'ga quyidagi YouTube obunalar yangilanishlari bo'yicha "
+        "avtomatik tahlil va eslatma tayyorla:\n"
+        "- Har bir jonli translyatsiya uchun 'manabu kanalda jonli translyatsiya bo'lyabdi' mazmunida aniq xabar va qisqa tahlil ber;\n"
+        "- Har bir yangi video uchun 'obunangizdagi kanalda yangi video qo'yildi' mazmunida aniq xabar va qisqa mavzu tahlilini ber;\n"
+        "- Oxirida foydalanuvchi qiziqishlariga mos 1 qatorlik tavsiya qo'sh va havolalarni saqlab qol.\n"
+        + "\n".join(raw_items)
+    )
+
+    try:
+        response, _, _ = await send_message_with_fallback(
+            user_id, prompt, use_custom_tools=False, enable_google_search=False
+        )
+        msg_text = format_response_with_sources(response) or "\n".join(raw_items)
+    except Exception as ai_err:
+        logging.warning(f"YouTube yangilanishini tahlil qilishda AI xatosi: {ai_err}")
+        lines = ["Janob, YouTube obunalaringizda yangilanish aniqlandi:"]
+        for lv in live_streams:
+            lines.append(
+                f"🔴 Jonli translyatsiya: {lv['uploader']} — {lv['title']}\n   🔗 {lv['url']}"
+            )
+        for nv in new_videos:
+            lines.append(
+                f"🆕 Yangi video: {nv['uploader']} — {nv['title']}\n   🔗 {nv['url']}"
+            )
+        msg_text = "\n".join(lines)
+
+    voice_bytes = (
+        await text_to_speech(msg_text) if is_voice_mode_enabled(user_id) else None
+    )
+    if voice_bytes:
+        voice_file = BufferedInputFile(voice_bytes, filename="jarvis_yt_alert.mp3")
+        await bot.send_voice(
+            chat_id=user_id,
+            voice=voice_file,
+            caption=msg_text[:1000] if len(msg_text) <= 1000 else None,
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+        if len(msg_text) > 1000:
+            await bot.send_message(
+                chat_id=user_id,
+                text=msg_text[:4000],
+                reply_markup=MAIN_MENU_KEYBOARD,
+            )
+    else:
+        await bot.send_message(
+            chat_id=user_id,
+            text=msg_text[:4000],
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+
+
+async def youtube_subscription_watcher():
+    """Orqa fonda har 1 soatda YouTube obunalaridagi yangi videolar va jonli efirlarni avtomatik kuzatadi."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            scan_res = await asyncio.to_thread(scan_subscriptions_for_new_and_live, 12)
+            await analyze_and_notify_yt_updates(ALLOWED_USER_ID, scan_res)
+        except Exception as yt_err:
+            logging.warning(f"YouTube obuna kuzatuvchisida xato: {yt_err}")
+        await asyncio.sleep(max(120, YT_WATCH_INTERVAL_SEC))
 
 
 async def reminder_scheduler():
@@ -1475,8 +1958,12 @@ async def reminder_scheduler():
                     prefix = "Kunlik eslatma" if is_daily else "Rejalashtirilgan eslatma"
                     alert_text = f"Janob, [{category}] {prefix.lower()} vaqti keldi: {msg_text}"
                     try:
-                        if is_voice_mode_enabled(user_id):
-                            voice_bytes = await text_to_speech(alert_text)
+                        voice_bytes = (
+                            await text_to_speech(alert_text)
+                            if is_voice_mode_enabled(user_id)
+                            else None
+                        )
+                        if voice_bytes:
                             voice_file = BufferedInputFile(
                                 voice_bytes, filename="jarvis_reminder.mp3"
                             )
@@ -1514,8 +2001,12 @@ async def reminder_scheduler():
                 set_last_briefing_date(ALLOWED_USER_ID, today_str)
                 try:
                     briefing_text = await generate_daily_briefing_text(ALLOWED_USER_ID)
-                    if is_voice_mode_enabled(ALLOWED_USER_ID):
-                        voice_bytes = await text_to_speech(briefing_text)
+                    voice_bytes = (
+                        await text_to_speech(briefing_text)
+                        if is_voice_mode_enabled(ALLOWED_USER_ID)
+                        else None
+                    )
+                    if voice_bytes:
                         voice_file = BufferedInputFile(
                             voice_bytes, filename="jarvis_briefing.mp3"
                         )
@@ -1567,21 +2058,49 @@ def extract_text_from_docx(doc_bytes: bytes) -> str:
 
 
 def clean_text_for_tts(text: str) -> str:
-    text = text.split("\n\nIshonchli manbalar:\n")[0].split("\n\nManbalar:\n")[0]
+    text = (
+        text.split("\n\nTasdiqlangan rasmiy manbalar:\n")[0]
+        .split("\n\nIsbotlangan manbalar:\n")[0]
+        .split("\n\nIshonchli manbalar:\n")[0]
+        .split("\n\nManbalar:\n")[0]
+    )
     text = re.sub(r"[*_`#>-]", "", text)
     return text.strip()
 
 
 async def text_to_speech(
-    text: str, voice: str = TTS_VOICE, rate: str = "+5%"
-) -> bytes:
+    text: str, voice: str = TTS_VOICE, rate: str | None = "+5%"
+) -> bytes | None:
+    """Matnni ovozga o'giradi; edge-tts vaqtincha bloklansa yoki uzilsa, xato chiqarmasdan None qaytaradi."""
     clean_text = clean_text_for_tts(text)
-    communicate = edge_tts.Communicate(clean_text, voice, rate=rate)
-    audio_buffer = io.BytesIO()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio_buffer.write(chunk["data"])
-    return audio_buffer.getvalue()
+    if not clean_text:
+        return None
+
+    attempts = [
+        {"rate": rate},
+        {"rate": "+0%"},
+        {},
+    ]
+
+    for opt in attempts:
+        try:
+            communicate = (
+                edge_tts.Communicate(clean_text, voice, rate=opt["rate"])
+                if "rate" in opt
+                else edge_tts.Communicate(clean_text, voice)
+            )
+            audio_buffer = io.BytesIO()
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    audio_buffer.write(chunk["data"])
+            audio_bytes = audio_buffer.getvalue()
+            if audio_bytes:
+                return audio_bytes
+        except Exception as e:
+            logging.warning(f"edge-tts xatosi ({voice}, {opt}): {e}")
+            await asyncio.sleep(0.5)
+
+    return None
 
 
 async def send_long_message(message: Message, text: str):
@@ -1680,17 +2199,20 @@ async def send_jarvis_reply(message: Message, reply_text: str, force_voice: bool
     if use_voice:
         await bot.send_chat_action(chat_id=message.chat.id, action="record_voice")
         voice_bytes = await text_to_speech(reply_text)
-        voice_file = BufferedInputFile(voice_bytes, filename="jarvis_reply.mp3")
+        if voice_bytes:
+            voice_file = BufferedInputFile(voice_bytes, filename="jarvis_reply.mp3")
+            if len(reply_text) <= 1000:
+                await message.answer_voice(
+                    voice=voice_file, caption=reply_text, reply_markup=MAIN_MENU_KEYBOARD
+                )
+            else:
+                await message.answer_voice(
+                    voice=voice_file, reply_markup=MAIN_MENU_KEYBOARD
+                )
+                await send_long_message(message, reply_text)
+            return
 
-        if len(reply_text) <= 1000:
-            await message.answer_voice(
-                voice=voice_file, caption=reply_text, reply_markup=MAIN_MENU_KEYBOARD
-            )
-        else:
-            await message.answer_voice(voice=voice_file, reply_markup=MAIN_MENU_KEYBOARD)
-            await send_long_message(message, reply_text)
-    else:
-        await send_long_message(message, reply_text)
+    await send_long_message(message, reply_text)
 
 
 # --- 9. Telegram Handlerlar ---
@@ -1702,7 +2224,11 @@ async def cmd_start(message: Message):
 
     welcome_text = (
         "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha modullar bilan ishga tushirildi: "
-        "kundalik ertalabki brifing, rus tili va buxgalteriya mashqlari, mavzuli eslatmalar va Excel, Word, PDF, TXT, Python fayllarga chiqarish, "
+        "har soatda obunalardagi yangi video va jonli translyatsiyalarni avtomatik tahlil qilib eslatish, "
+        "kundalik ertalabki brifing, har kuni o'sib boruvchi tartibda rus tili mashqlari, "
+        "barcha savollarga isbotlangan manbalar asosida aniq javoblar, ishonchli ochiq kutubxonalardan kitoblarni PDF holatda yuklab berish, "
+        "har qanday rasm va video muammolarni tahlil qilib tuzatish yo'lini ko'rsatish, "
+        "mavzuli eslatmalar va Excel, Word, PDF, TXT, Python fayllarga chiqarish, "
         "YouTube akkaunt tahlili, ochiq Telegram va YouTube qidiruvi/yuklash, "
         "Konstitutsiya va soliq manbalari, ovozli muloqot hamda hujjat tahlili tayyor."
     )
@@ -1751,10 +2277,26 @@ async def cmd_briefing(message: Message):
 async def cmd_russian_lesson(message: Message):
     user_id = message.from_user.id
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    lesson_num, level_name, stage_goal, prev_phrases = get_next_russian_lesson_state(
+        user_id
+    )
+    avoid_block = (
+        f"Avval o'tilgan so'z/iboralar (bularni takrorlama): {', '.join(prev_phrases[:15])}.\n"
+        if prev_phrases
+        else ""
+    )
+
     prompt = (
-        "Boshlang'ich darajada rus tilini o'rganayotgan 'Janob' uchun 1 ta foydali kundalik so'z yoki ibora ber: "
-        "ruscha yozilishi, o'zbekcha talaffuzi, tarjimasi, 1 ta qisqa gap va 1 ta savolli mini-mashq. "
-        "Shuningdek, oxirgi qatorda FAQAT ruscha iborani 'RUS_AUDIO:' belgisidan keyin alohida yoz."
+        f"Rus tilini noldan boshlab o'rganayotgan 'Janob' uchun #{lesson_num}-darsni tayyorla.\n"
+        f"Joriy bosqich: {level_name}.\n"
+        f"Bosqich talabi (oldingi darsdan bir pog'ona murakkabroq bo'lsin): {stage_goal}\n"
+        f"{avoid_block}"
+        f"Javob tuzilmasi:\n"
+        f"1) Dars #{lesson_num} ({level_name});\n"
+        f"2) Yangi ruscha so'z/ibora, o'zbekcha talaffuzi va tarjimasi;\n"
+        f"3) Shu bosqichga mos jonli misol gap/dialog;\n"
+        f"4) Amaliy mashq(lar) (javobini keyingi xabarda tekshirib berishingni ayt);\n"
+        f"5) Oxirgi qatorda FAQAT talaffuz qilinadigan ruscha asosiy iborani 'RUS_AUDIO:' belgisidan keyin alohida yoz."
     )
     try:
         response, _, _ = await send_message_with_fallback(
@@ -1769,14 +2311,21 @@ async def cmd_russian_lesson(message: Message):
         else:
             reply_text = raw.strip()
 
+        save_russian_progress(
+            user_id, lesson_num, level_name, ru_phrase or f"Dars #{lesson_num}"
+        )
+        save_message_to_db(user_id, "user", f"/rus (Dars #{lesson_num})")
+        save_message_to_db(user_id, "model", reply_text)
+
         await send_jarvis_reply(message, reply_text)
         if ru_phrase:
-            ru_voice = await text_to_speech(ru_phrase, voice=RU_TTS_VOICE, rate="-15%")
-            await message.answer_voice(
-                voice=BufferedInputFile(ru_voice, filename="rus_talaffuz.mp3"),
-                caption=f"🇷🇺 Talaffuz (sekin): {ru_phrase}",
-                reply_markup=MAIN_MENU_KEYBOARD,
-            )
+            ru_voice = await text_to_speech(ru_phrase, voice=RU_TTS_VOICE, rate=None)
+            if ru_voice:
+                await message.answer_voice(
+                    voice=BufferedInputFile(ru_voice, filename="rus_talaffuz.mp3"),
+                    caption=f"🇷🇺 Dars #{lesson_num} talaffuzi: {ru_phrase}",
+                    reply_markup=MAIN_MENU_KEYBOARD,
+                )
     except Exception as e:
         await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
 
@@ -1786,16 +2335,17 @@ async def cmd_accounting_drill(message: Message):
     user_id = message.from_user.id
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
     prompt = (
-        "O'zbekiston buxgalteriya hisobi va Soliq kodeksi asosida 'Janob' uchun 1 ta qisqa amaliy mashq ber: "
+        "O'zbekiston buxgalteriya hisobi (BHMS) va Soliq kodeksi rasmiy manbalari "
+        "(site:lex.uz OR site:soliq.uz) asosida 'Janob' uchun 1 ta aniq amaliy mashq ber: "
         "1) 1 ta buxgalteriya operatsiyasi va uning buxgalteriya provodkasi (Debit/Kredit); "
-        "2) Soliq/QQS jihatidan 1 ta qisqa eslatma; "
-        "3) Oxirida javobni tekshirish uchun 1 ta qisqa savol."
+        "2) Soliq/QQS/BHMS jihatidan aniq modda/qoida va manba havolasi; "
+        "3) Oxirida javobni tekshirish uchun 1 ta amaliy savol."
     )
     try:
         response, _, _ = await send_message_with_fallback(
-            user_id, prompt, use_custom_tools=False, enable_google_search=False
+            user_id, prompt, use_custom_tools=False, enable_google_search=True
         )
-        reply_text = format_response_with_sources(response)
+        reply_text = format_response_with_sources(response, strict_official_sources=True)
         await send_jarvis_reply(message, reply_text)
     except Exception as e:
         await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
@@ -1938,6 +2488,76 @@ async def handle_voice(message: Message):
         )
 
 
+@dp.message(F.video)
+async def handle_video(message: Message):
+    user_id = message.from_user.id
+    vid = message.video
+
+    if vid.file_size and vid.file_size > 20 * 1024 * 1024:
+        await message.answer(
+            "Janob, video hajmi 20 MB dan katta. Telegram botining yuklab olish cheklovi sababli videoni tahlil qila olmadim.",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+        return
+
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+    try:
+        buffer = io.BytesIO()
+        await bot.download(vid, destination=buffer)
+        video_bytes = buffer.getvalue()
+        mime_type = vid.mime_type or "video/mp4"
+
+        caption_txt = (message.caption or "").strip()
+        prompt_text = (
+            f"Foydalanuvchi izohi: {caption_txt}\n"
+            "Ushbu videoni diqqat bilan ko'rib chiq (sohasidan qat'i nazar: buxgalteriya, dasturlash/kod, "
+            "texnik nosozlik, hujjat, o'quv topshirig'i yoki kundalik muammo):\n"
+            "1) Videodagi holat, matn, raqamlar yoki xato xabarini aniq tahlil qil;\n"
+            "2) Muammoning asl sababini va to'g'ri yechimini (kod, provodka, formula yoki javobni) ko'rsat;\n"
+            "3) Muammoni bosqichma-bosqich to'g'irlash yo'lini aniq va tushunarli ayt."
+            if caption_txt
+            else (
+                "Ushbu videoni diqqat bilan ko'rib chiq (sohasidan qat'i nazar: buxgalteriya, dasturlash/kod, "
+                "texnik nosozlik, hujjat, o'quv topshirig'i yoki kundalik muammo):\n"
+                "1) Videodagi holat, raqamlar yoki xatoni tahlil qil;\n"
+                "2) Muammoning asl sababini va to'g'ri yechimini ko'rsat;\n"
+                "3) To'g'irlash yo'lini bosqichma-bosqich ayt."
+            )
+        )
+
+        video_part = types.Part.from_bytes(
+            data=video_bytes,
+            mime_type=mime_type,
+        )
+
+        response, generated_files, _ = await send_message_with_fallback(
+            user_id,
+            [video_part, prompt_text],
+            use_custom_tools=True,
+            enable_google_search=False,
+        )
+
+        reply_text = (
+            format_response_with_sources(response)
+            or "Janob, videoni tahlil qilishda natija olinmadi."
+        )
+
+        save_message_to_db(user_id, "user", f"[Video yuborildi] {prompt_text}")
+        save_message_to_db(user_id, "model", reply_text)
+
+        await send_jarvis_reply(message, reply_text)
+        if generated_files:
+            await send_generated_files(message, generated_files)
+
+    except Exception as e:
+        logging.exception("Video tahlilida xatolik:")
+        await message.answer(
+            f"Uzr so‘rayman, Janob. Video tahlil modulida nosozlik yuz berdi: {e}",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+
+
 @dp.message(F.photo)
 async def handle_photo(message: Message):
     user_id = message.from_user.id
@@ -1949,10 +2569,22 @@ async def handle_photo(message: Message):
         await bot.download(photo, destination=buffer)
         image_bytes = buffer.getvalue()
 
+        caption_txt = (message.caption or "").strip()
         prompt_text = (
-            message.caption
-            if message.caption
-            else "Ushbu tasvirni batafsil tahlil qil va asosiy ma'lumotlarni keltir."
+            f"Foydalanuvchi izohi: {caption_txt}\n"
+            "Ushbu tasvirni diqqat bilan tahlil qil (sohasidan qat'i nazar: buxgalteriya, dasturlash/kod, "
+            "texnik xato, hujjat, o'quv topshirig'i yoki kundalik muammo):\n"
+            "1) Rasmdagi matn, raqamlar, xato xabari yoki holatni aniq tahlil qil;\n"
+            "2) Muammoning asl sababini va to'g'ri yechimini (kod, provodka, formula yoki javobni) yoz;\n"
+            "3) Muammoni bosqichma-bosqich to'g'irlash yo'lini aniq ko'rsat."
+            if caption_txt
+            else (
+                "Ushbu tasvirni diqqat bilan tahlil qil (sohasidan qat'i nazar: buxgalteriya, dasturlash/kod, "
+                "texnik xato, hujjat, o'quv topshirig'i yoki kundalik muammo):\n"
+                "1) Rasmdagi holat, raqamlar yoki xatoni tahlil qil;\n"
+                "2) Muammoning asl sababini va to'g'ri yechimini ber;\n"
+                "3) To'g'irlash yo'lini bosqichma-bosqich ayt."
+            )
         )
 
         image_part = types.Part.from_bytes(
@@ -2100,11 +2732,73 @@ async def handle_text(message: Message):
             )
         return
 
-    # 2. Kitob qidiruvini aniqlash (ishonchli manbalardan PDF/elektron yoki audiokitob)
+    # 2. Kitobni ishonchli ochiq manbadan PDF holatda yuklab berish so'rovini tekshirish
     is_book_query = any(b in lower_text for b in BOOK_SEARCH_KEYWORDS)
-    is_book_pdf_only = is_book_query and not any(
+    wants_audio_book = is_book_query and any(
         a in lower_text for a in ("audio", "mp3", "ovoz", "audiokitob", "eshit")
     )
+    wants_pdf_book_download = (
+        is_book_query
+        and not wants_audio_book
+        and any(w in lower_text for w in ("pdf", "yukl", "tort", "skachat", "fayl"))
+    )
+
+    if wants_pdf_book_download:
+        status_msg = await message.answer(
+            "Janob, ishonchli ochiq kutubxonalardan kitobning PDF nusxasi qidirilmoqda va yuklanmoqda..."
+        )
+        await bot.send_chat_action(chat_id=message.chat.id, action="upload_document")
+        try:
+            pdf_bytes, pdf_filename, summary_text, source_lines = (
+                await fetch_trusted_open_book_pdf(user_id, text_body)
+            )
+            sources_block = (
+                "\n\nIsbotlangan ochiq manbalar:\n" + "\n".join(source_lines)
+                if source_lines
+                else ""
+            )
+
+            if pdf_bytes:
+                doc_file = BufferedInputFile(pdf_bytes, filename=pdf_filename)
+                caption_txt = f"📚 {pdf_filename}\nIshonchli ochiq manbadan yuklandi."
+                await message.answer_document(
+                    document=doc_file,
+                    caption=caption_txt[:1000],
+                    reply_markup=MAIN_MENU_KEYBOARD,
+                )
+                await status_msg.delete()
+
+                reply_text = (
+                    (summary_text or f"Janob, '{pdf_filename}' PDF fayli tayyor.")
+                    + sources_block
+                )
+                save_message_to_db(user_id, "user", text_body)
+                save_message_to_db(user_id, "model", reply_text)
+                await send_jarvis_reply(message, reply_text)
+                return
+
+            # Agar to'g'ridan-to'g'ri .pdf fayl topilmasa, ishonchli manba havolalari bilan ma'lumot beramiz
+            await status_msg.delete()
+            fallback_reply = (
+                (
+                    summary_text
+                    or "Janob, ushbu kitob bo‘yicha ochiq kutubxona sahifalari topildi, lekin to‘g‘ridan-to‘g‘ri PDF fayl yuklash havolasi mavjud emas."
+                )
+                + sources_block
+            )
+            save_message_to_db(user_id, "user", text_body)
+            save_message_to_db(user_id, "model", fallback_reply)
+            await send_jarvis_reply(message, fallback_reply)
+            return
+        except PermissionError as pe:
+            await status_msg.edit_text(f"Uzr so‘rayman, Janob. {pe}")
+            return
+        except Exception as book_err:
+            logging.warning(f"Kitob PDF yuklashda xatolik: {book_err}")
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
     # 3. Shaxsiy YouTube akkaunt so'rovlarini va tahlilini aniqlash
     is_my_yt_query = any(k in lower_text for k in MY_YT_KEYWORDS) and any(
@@ -2127,6 +2821,7 @@ async def handle_text(message: Message):
 
     # 4. Faqat aniq YouTube havolasi yoki media/audiokitob yuklash so'rovi bo'lsa yt-dlp ga yuborish
     yt_match = YOUTUBE_URL_PATTERN.search(text_body)
+    is_book_pdf_only = is_book_query and not wants_audio_book
     has_media_download_intent = (
         not is_my_yt_query
         and not is_book_pdf_only
@@ -2163,41 +2858,21 @@ async def handle_text(message: Message):
             logging.exception("YouTube yuklashda xatolik:")
         return
 
-    # 5. Bugungi kun va soat holatidagi jonli ma'lumotlar, ishonchli kitoblar (PDF/audio), rasmiy soliq va huquqiy saytlar, eslatmalar, hujjatlar, YouTube tahlili
+    # 5. Barcha savollarga Google Search orqali isbotlangan manbalar bilan aniq javob berish
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
     try:
         needs_custom_tools = should_enable_custom_tools(text_body)
         is_tax_query = any(k in lower_text for k in TAX_DOMAIN_KEYWORDS)
         is_legal_query = any(k in lower_text for k in LEGAL_DOMAIN_KEYWORDS)
-        strict_book_mode = not needs_custom_tools and is_book_query
-        use_search_for_text = (
-            not needs_custom_tools
-            and (
-                strict_book_mode
-                or is_tax_query
-                or is_legal_query
-                or any(
-                    w in lower_text
-                    for w in (
-                        "ob-havo",
-                        "ob havo",
-                        "kurs",
-                        "valyuta",
-                        "yangilik",
-                        "bugun",
-                        "kecha",
-                        "hozir",
-                        "2026",
-                    )
-                )
-            )
-        )
+        strict_official_mode = not needs_custom_tools and (is_tax_query or is_legal_query)
+        strict_book_mode = not needs_custom_tools and not strict_official_mode and is_book_query
+        use_search_for_text = not needs_custom_tools
 
         if strict_book_mode:
             trusted_filter = " OR ".join(f"site:{s}" for s in TRUSTED_BOOK_SITES)
             query_to_send = (
-                f"Faqat ishonchli va taqiqlanmagan elektron kutubxona manbalaridan "
+                f"Faqat ishonchli va taqiqlanmagan ochiq elektron kutubxona manbalaridan "
                 f"({trusted_filter}) quyidagi kitobning PDF, elektron yoki audio (audiokitob) "
                 f"shaklini topib, muallifi, qisqacha tavsifi va haqiqiy manba havolalarini keltir. "
                 f"Taqiqlangan yoki shubhali manbalardan foydalanma: {text_body}"
@@ -2210,9 +2885,15 @@ async def handle_text(message: Message):
             )
         elif not needs_custom_tools and is_tax_query:
             query_to_send = (
-                f"O'zbekiston Respublikasi soliq qo'mitasi va rasmiy soliq saytlari "
-                f"(site:soliq.uz OR site:my.soliq.uz OR site:new.soliqservis.uz OR site:lex.uz) "
-                f"ma'lumotlari asosida quyidagi so'rovga eng so'nggi yangiliklar va aniq havolalar bilan javob ber: {text_body}"
+                f"O'zbekiston Respublikasi buxgalteriya hisobi (BHMS), Soliq kodeksi va rasmiy manbalari "
+                f"(site:lex.uz OR site:soliq.uz OR site:my.soliq.uz OR site:new.soliqservis.uz) "
+                f"ma'lumotlari asosida quyidagi buxgalteriya/soliq savoliga aniq qoidalar, provodka/hisob-kitob, "
+                f"sanalar va rasmiy havolalar bilan javob ber: {text_body}"
+            )
+        elif not needs_custom_tools:
+            query_to_send = (
+                f"Quyidagi savolga tekshirilgan, aniq va isbotlangan manbalar asosida "
+                f"faktlar va havolalar bilan javob ber: {text_body}"
             )
         else:
             query_to_send = text_body
@@ -2224,7 +2905,11 @@ async def handle_text(message: Message):
             enable_google_search=use_search_for_text,
         )
         reply_text = (
-            format_response_with_sources(response, strict_book_sources=strict_book_mode)
+            format_response_with_sources(
+                response,
+                strict_book_sources=strict_book_mode,
+                strict_official_sources=strict_official_mode,
+            )
             or "Kechirasiz, Janob, javob shakllantirishda uzilish yuz berdi."
         )
 
@@ -2265,6 +2950,7 @@ async def main():
     init_db()
     await start_web_server()
     asyncio.create_task(reminder_scheduler())
+    asyncio.create_task(youtube_subscription_watcher())
     await asyncio.sleep(1.5)
     await dp.start_polling(bot, drop_pending_updates=True)
 
