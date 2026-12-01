@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict
-from urllib.parse import quote_plus, unquote, urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -90,13 +90,20 @@ Qoidalar:
 """
 
 FALLBACK_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.7-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-4-neon",
+    "gemini-4-carbon",
 ]
+
 TTS_VOICE = "uz-UZ-SardorNeural"
 RU_TTS_VOICE = "ru-RU-DmitryNeural"
 DB_PATH = "jarvis_memory.db"
@@ -115,6 +122,7 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton(text="📒 Buxgalteriya"),
         ],
         [
+            KeyboardButton(text="📚 Kitob (PDF)"),
             KeyboardButton(text="🧹 Xotirani tozalash"),
         ],
     ],
@@ -379,7 +387,7 @@ SUPPORTED_DOC_MIMES = {
     "text/html": "text/html",
     "application/json": "application/json",
     "text/x-python": "text/plain",
-    "application/javascript": "text/plain",
+    "text/javascript": "text/plain",
 }
 
 SUPPORTED_EXTENSIONS = {
@@ -891,7 +899,6 @@ async def fetch_trusted_open_book_pdf(
             candidate_urls.append(u_clean)
             source_lines.append(f"• Manba: {u_clean}")
 
-    # .pdf bilan tugaydigan havolalarni birinchi o'ringa qo'yamiz
     candidate_urls.sort(key=lambda u: 0 if ".pdf" in u.lower() else 1)
 
     headers = {
@@ -2641,6 +2648,13 @@ async def handle_text(message: Message):
     elif text_body == "📒 Buxgalteriya":
         await cmd_accounting_drill(message)
         return
+    elif text_body == "📚 Kitob (PDF)":
+        await message.answer(
+            "Qaysi kitob yoki hujjatning PDF nusxasi kerak, Janob? "
+            "(Masalan: 'O‘tkan kunlar kitobini pdf yuklab ber' yoki 'Soliq kodeksi pdf')",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+        return
     elif text_body == "🧹 Xotirani tozalash":
         await cmd_clear(message)
         return
@@ -2683,7 +2697,7 @@ async def handle_text(message: Message):
             else (at_channel_match.group(1) if at_channel_match else "")
         )
         clean_tg_kw = re.sub(
-            r"(https?://\S+|@[a-zA-Z0-9_]+|\b(jarvis|telegram|telegramdan|telegramdagi|kanaldan|kanallardan|dan|dagi|oxirgi|yangi|postlarni|xabarlarni|qo'shiq|qoshiq|qo'shiqlarini|qoshiqlarini|video|videolarini|topib|top|ber|o'qib|oqib|chiqar|menga)\b)",
+            r"(https?://\S+|@[a-zA-Z0-9_]+|\b(jarvis|telegram|telegramdan|telegramdagi|kanaldan|kanallardan|dan|dagi|oxirgi|yangi|postlarni|xabarlarni|qo'shiq|qoshiq|qo'shiqlarini|qoshig'ini|video|videolarini|topib|top|ber|o'qib|oqib|chiqar|menga)\b)",
             " ",
             lower_text,
         )
@@ -2777,7 +2791,6 @@ async def handle_text(message: Message):
                 await send_jarvis_reply(message, reply_text)
                 return
 
-            # Agar to'g'ridan-to'g'ri .pdf fayl topilmasa, ishonchli manba havolalari bilan ma'lumot beramiz
             await status_msg.delete()
             fallback_reply = (
                 (
