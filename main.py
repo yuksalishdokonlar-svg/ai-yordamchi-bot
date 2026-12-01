@@ -82,15 +82,12 @@ Qoidalar:
 """
 
 FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
-    "gemini-4-hydrogen",
-    "gemini-4-argon",
-    "gemini-4-carbon",
 ]
 TTS_VOICE = "uz-UZ-SardorNeural"
 RU_TTS_VOICE = "ru-RU-DmitryNeural"
@@ -1230,10 +1227,10 @@ async def send_message_with_fallback(
     history = load_history_from_db(user_id)
     last_error = None
     quota_hit = False
+    auth_hit = False
 
     for api_key in API_KEYS_POOL:
         key_client = genai.Client(api_key=api_key)
-        retry_next_key = True
 
         for model_id in FALLBACK_MODELS:
             generated_files: list[tuple[str, bytes]] = []
@@ -1258,23 +1255,25 @@ async def send_message_with_fallback(
                 err_str = str(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     quota_hit = True
+                elif "401" in err_str or "UNAUTHENTICATED" in err_str:
+                    auth_hit = True
                 elif "404" in err_str or "NOT_FOUND" in err_str:
                     logging.warning(f"{model_id} topilmadi (404), keyingi modelga o'tilmoqda...")
-                else:
-                    retry_next_key = False
                 logging.warning(
                     f"{model_id} vaqtincha javob bermadi ({e}), keyingi zaxira modelga o'tilmoqda..."
                 )
                 await asyncio.sleep(1.0)
                 continue
 
-        if not retry_next_key:
-            break
-
     if quota_hit:
         raise RuntimeError(
             "Gemini API bepul kvotasi vaqtincha tugadi (429). Birozdan so‘ng qayta urinib ko‘ring "
-            "yoki Google AI Studio’dan yangi API kalit ulab qo‘ying."
+            "yoki Google AI Studio’dan yangi loyiha/API kalit ulab qo‘ying."
+        )
+    if auth_hit:
+        raise RuntimeError(
+            "Gemini API kaliti yaroqsiz (401). Render Environment sozlamasidagi GEMINI_API_KEY ni "
+            "Google AI Studio’dagi haqiqiy kalitga almashtiring."
         )
     raise last_error
 
@@ -2139,4 +2138,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
