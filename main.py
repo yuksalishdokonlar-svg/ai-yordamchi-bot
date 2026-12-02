@@ -41,6 +41,7 @@ from openpyxl.utils import get_column_letter
 
 from creative_tech import build_creative_tech_guidance
 from finance_notes import create_finance_notes_tools, init_finance_notes_tables
+from video_maker import create_ai_video_file
 
 # 1. .env faylidan o'zgaruvchilarni yuklash
 load_dotenv()
@@ -2881,7 +2882,7 @@ async def cmd_start(message: Message):
     welcome_text = (
         "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha kengaytirilgan modullar bilan ishga tushirildi: "
         "lex.uz asosidagi soliq kalkulyatori, formatlangan va formulali Excel (.xlsx) generatori hamda .xlsx fayl tekshiruvchi/tuzatuvchi, "
-        "Unicode (.ttf) PDF va .py kod generatori, rus tili darslari (/rus, /rus_lugat, /rus_test) hamda ovozli talaffuz tahlili, "
+        "Unicode (.ttf) PDF va .py kod generatori, AI .mp4 video generatori, rus tili darslari (/rus, /rus_lugat, /rus_test) hamda ovozli talaffuz tahlili, "
         "moliya/vazifa/qaydlar, dasturlash/AI/marketing yordamchisi, eslatmalar, YouTube obuna/jonli efir nazorati, "
         "kundalik brifing va /backup zaxirasi tayyor."
     )
@@ -3719,6 +3720,56 @@ async def handle_text(message: Message):
             except Exception:
                 pass
 
+    is_make_ai_video = any(
+        k in lower_text
+        for k in (
+            "ai video",
+            "sun'iy intellekt video",
+            "video yasab",
+            "video yasa",
+            "video yarat",
+            "video tayyorla",
+        )
+    ) and not any(
+        w in lower_text for w in ("youtube", "yutub", "yutube", "silka", "havola", "link")
+    )
+
+    if is_make_ai_video:
+        clean_topic = re.sub(
+            r"\b(menga|jarvis|ai|sun'iy|intellekt|video|yasab|yasa|yarat|tayyorla|ber|mavzusi|mavzusida|haqida|bo'yicha|boyicha)\b",
+            " ",
+            text_body,
+            flags=re.IGNORECASE,
+        )
+        clean_topic = re.sub(r"\s+", " ", clean_topic).strip(" -.,!?\"'") or text_body
+
+        status_msg = await message.answer(
+            f"Janob, '{clean_topic}' mavzusida AI video ssenariy, tasvirlar, ovoz va subtitrlar bilan .mp4 fayl yig‘ilmoqda..."
+        )
+        await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                mp4_path, script_summary = await create_ai_video_file(
+                    topic=clean_topic,
+                    api_keys=API_KEYS_POOL,
+                    models=FALLBACK_MODELS,
+                    tts_voice=TTS_VOICE,
+                    out_dir=tmp_dir,
+                )
+                await message.answer_video(
+                    video=FSInputFile(mp4_path),
+                    caption=f"🎬 {clean_topic}\n\n{script_summary}"[:1000],
+                    reply_markup=MAIN_MENU_KEYBOARD,
+                )
+            await status_msg.delete()
+            save_message_to_db(user_id, "user", text_body)
+            save_message_to_db(user_id, "model", f"AI .mp4 video yaratildi: {script_summary}")
+        except Exception as vid_err:
+            logging.exception("AI video yaratishda xato:")
+            await status_msg.edit_text(f"Uzr so‘rayman, Janob. AI video yaratishda xato: {vid_err}")
+        return
+
     is_my_yt_query = any(k in lower_text for k in MY_YT_KEYWORDS) and any(
         w in lower_text
         for w in (
@@ -3739,9 +3790,25 @@ async def handle_text(message: Message):
 
     yt_match = YOUTUBE_URL_PATTERN.search(text_body)
     is_book_pdf_only = is_book_query and not wants_audio_book
+    is_creative_ai_request = any(
+        w in lower_text
+        for w in (
+            "yasab ber",
+            "yasa",
+            "yarat",
+            "tayyorla",
+            "ssenariy",
+            "prompt",
+            "promt",
+            "ai video",
+            "sun'iy intellekt video",
+            "reja",
+        )
+    )
     has_media_download_intent = (
         not is_my_yt_query
         and not is_book_pdf_only
+        and not is_creative_ai_request
         and not any(k in lower_text for k in FILE_GEN_KEYWORDS)
         and any(w in lower_text for w in YT_MEDIA_KEYWORDS)
     )
