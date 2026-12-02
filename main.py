@@ -21,7 +21,10 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
+    CallbackQuery,
     FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -32,7 +35,9 @@ from dotenv import load_dotenv
 from fpdf import FPDF
 from google import genai
 from google.genai import types
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 
 # 1. .env faylidan o'zgaruvchilarni yuklash
 load_dotenv()
@@ -82,10 +87,11 @@ Qoidalar:
   4) Xatoni bosqichma-bosqich to'g'irlash yo'lini aniq va tushunarli ayt.
 - Agar foydalanuvchi ochiq Telegram kanallari (t.me/... yoki @username) yoki Telegram'dagi ma'lumotlarni topishni so'rasa, Google Search (site:t.me) natijalaridan foydalanib haqiqiy ochiq Telegram kanallari va postlarining t.me havolalarini ro'yxat qilib ber.
 - QAT'IY XAVFSIZLIK QOIDASI: O'zbekiston Respublikasi qonunchiligida taqiqlangan ekstremistik, terroristik, radikal va aqidaparastlik g'oyalarini targ'ib qiluvchi ma'ruzalar, kitoblar, adabiyotlar, tashkilotlar, kanallar va videolarni HECH QACHON qidirmagin, topmagin, tavsiya qilmagin va yuklab bermagin.
-- Hujjatlar (PDF, Word yoki matnli fayllar) yuborilganda ularning asosiy mazmuni, raqamlar va muhim xulosalarini tizimli ravishda chiqar.
-- Agar foydalanuvchi Excel (.xlsx), Word (.docx), PDF (.pdf), TXT (.txt) yoki Python (.py) fayl tayyorlab berishni so'rasa (qidirish emas, balki yangi hujjat/kod fayli yaratish), HECH QACHON soxta havola yozma! Tegishli fayl yaratish funksiyasini (create_excel_file, create_word_file, create_pdf_file, create_text_file yoki create_python_file) chaqir.
+- Hujjatlar (PDF, Word, Excel yoki matnli fayllar) yuborilganda ularning asosiy mazmuni, formulalar/xatolar, raqamlar va muhim xulosalarini tizimli ravishda chiqar; kerak bo'lsa tuzatilgan faylni yarat.
+- Agar foydalanuvchi Excel (.xlsx), Word (.docx), PDF (.pdf), TXT (.txt) yoki Python (.py) fayl tayyorlab berishni so'rasa (qidirish emas, balki yangi hujjat/kod fayli yaratish), HECH QACHON soxta havola yozma! Tegishli fayl yaratish funksiyasini (create_excel_file, create_word_file, create_pdf_file, create_text_file yoki create_python_file) chaqir. Excel jadval yaratganda rows_json ni ro'yxatlar ro'yxati (`[["Ustun1", "Ustun2"], ["Qiymat", "=B2*C2"]]`) ko'rinishida va haqiqiy Excel formulalari (`=SUM(...)`, `=B2*C2` va h.k.) bilan ber.
 - Agar foydalanuvchi o'zining YouTube akkauntidagi videolarni (keyinroq ko'rish, yoqtirilganlar, obunalar, tarix) ko'rishni, yuklab olishni yoki qiziqishlarini tahlil qilib tavsiyalar berishni so'rasa, tegishli YouTube akkaunt funksiyalaridan (get_my_youtube_videos, download_from_my_youtube yoki analyze_my_youtube_interests) foydalan.
-- Eslatma qo'yishda mavzu/turini (category: 'ish', 'soliq', 'o'qish', 'shaxsiy' yoki 'umumiy') ham aniq ko'rsat.
+- Eslatma qo'yishda mavzu/turini (category: 'ish', 'soliq', 'o'qish', 'shaxsiy' yoki 'umumiy') ham aniq ko'rsat; eslatmani o'zgartirish uchun update_reminder funksiyasidan foydalan.
+- Yangi ruscha so'z/ibora o'rgatilganda save_russian_vocab_word funksiyasi orqali lug'atga ham saqlab bor.
 - O'zbek tilida ravon javob ber.
 """
 
@@ -160,6 +166,10 @@ REMINDER_KEYWORDS = (
     "bekor qil",
     "o'chir",
     "ochir",
+    "ko'chir",
+    "kochir",
+    "o'zgartir",
+    "ozgartir",
     "reja",
     "jadval",
 )
@@ -404,6 +414,7 @@ SUPPORTED_EXTENSIONS = {
 }
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
@@ -432,6 +443,7 @@ class OwnerOnlyMiddleware(BaseMiddleware):
 
 
 dp.message.middleware(OwnerOnlyMiddleware())
+dp.callback_query.middleware(OwnerOnlyMiddleware())
 
 
 # --- 4. SQLite Ma'lumotlar Bazasi ---
@@ -490,6 +502,18 @@ def init_db():
                 lesson_num INTEGER NOT NULL,
                 level_name TEXT NOT NULL,
                 phrase TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS russian_vocabulary (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                ru_word TEXT NOT NULL,
+                uz_meaning TEXT NOT NULL,
+                example_ru TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -637,6 +661,50 @@ def save_russian_progress(user_id: int, lesson_num: int, level_name: str, phrase
             (user_id, lesson_num, level_name, phrase[:200]),
         )
         conn.commit()
+
+
+def add_russian_vocab(
+    user_id: int, ru_word: str, uz_meaning: str, example_ru: str = ""
+) -> str:
+    w_clean = (ru_word or "").strip()
+    m_clean = (uz_meaning or "").strip()
+    if not w_clean or not m_clean:
+        return "Lug'atga saqlash uchun ruscha so'z va o'zbekcha ma'nosi kerak."
+
+    with sqlite3.connect(DB_PATH) as conn:
+        existing = conn.execute(
+            "SELECT id FROM russian_vocabulary WHERE user_id = ? AND LOWER(ru_word) = LOWER(?)",
+            (user_id, w_clean),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE russian_vocabulary SET uz_meaning = ?, example_ru = ? WHERE id = ?",
+                (m_clean[:160], (example_ru or "")[:200], existing[0]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO russian_vocabulary (user_id, ru_word, uz_meaning, example_ru)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, w_clean[:120], m_clean[:160], (example_ru or "")[:200]),
+            )
+        conn.commit()
+    return f"Lug'atga saqlandi: '{w_clean}' — {m_clean}"
+
+
+def get_russian_vocab_list(user_id: int, limit: int = 25) -> list[tuple]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            """
+            SELECT id, ru_word, uz_meaning, example_ru
+            FROM russian_vocabulary
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
 
 
 def has_seen_yt_count() -> int:
@@ -1316,7 +1384,7 @@ def download_youtube_media(
                 pass
 
 
-# --- 6. Eslatmalar, lex.uz Soliq Kalkulyatori, YouTube Akkaunt va Fayl Yaratish ---
+# --- 6. Eslatmalar, lex.uz Soliq Kalkulyatori, YouTube Akkaunt va Fayl Yaratish/Tahlil ---
 def _safe_filename(filename: str, default_ext: str) -> str:
     clean = re.sub(r'[\\/*?:"<>|]', "_", filename.strip())
     if not clean:
@@ -1400,17 +1468,50 @@ def _build_pdf_bytes_from_text(title: str, content: str) -> bytes:
     return bytes(pdf.output())
 
 
+def extract_text_and_formulas_from_xlsx(xlsx_bytes: bytes) -> str:
+    wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    wb_val = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+    parts: list[str] = []
+
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        ws_v = wb_val[sheet_name]
+        rows_txt: list[str] = [f"\n[Sheet: {sheet_name}]"]
+        error_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+
+        for r in range(1, min(ws.max_row, 80) + 1):
+            row_cells: list[str] = []
+            has_content = False
+            for c in range(1, min(ws.max_column, 20) + 1):
+                col_let = get_column_letter(c)
+                f_val = ws.cell(row=r, column=c).value
+                c_val = ws_v.cell(row=r, column=c).value
+                if f_val is not None:
+                    has_content = True
+                    f_str = str(f_val)
+                    if f_str.startswith("="):
+                        row_cells.append(f"{col_let}{r}: formula={f_str} (qiymat={c_val})")
+                    elif any(err in f_str for err in error_tokens) or (
+                        c_val is not None and any(err in str(c_val) for err in error_tokens)
+                    ):
+                        row_cells.append(f"{col_let}{r}: [XATO: {f_str} / {c_val}]")
+                    else:
+                        row_cells.append(f"{col_let}{r}={f_str}")
+            if has_content:
+                rows_txt.append(f"Qator {r}: " + " | ".join(row_cells))
+
+        if len(rows_txt) > 1:
+            parts.append("\n".join(rows_txt))
+
+    return "\n".join(parts)
+
+
 async def fetch_lex_uz_tax_rate(
     user_id: int,
     tax_topic: str,
     article_hint: str = "",
     default_rate: float = 12.0,
 ) -> tuple[float, str, str]:
-    """
-    Avval lex.uz sahifalaridan, zarurat tug'ilsa Google Search (site:lex.uz) orqali
-    soliq turiga mos foiz stavkasi va modda matnini olishga harakat qiladi.
-    Qaytaradi: (rate, article_excerpt, source_url)
-    """
     source_url = "https://lex.uz/docs/-4674902"
     search_terms = " ".join(
         x for x in ("Soliq kodeksi", article_hint, tax_topic, "stavka") if x
@@ -1503,10 +1604,6 @@ def calculate_vat_and_depreciation(
     lex_excerpt: str = "",
     lex_url: str = "https://lex.uz/docs/-4674902",
 ) -> str:
-    """
-    Soliq kodeksi moddalari mazmuni, lex.uz dan olingan stavka va amaliy hisob-kitob
-    bilan birga QQS, daromad solig'i, boshqa soliqlar yoki amortizatsiyani hisoblaydi.
-    """
     m = (mode or "").strip().lower()
     rate_factor = vat_rate / 100.0
     label = (tax_label or "").strip()
@@ -1585,7 +1682,7 @@ def calculate_vat_and_depreciation(
         elif "yer" in t_low:
             modda_info = (
                 "O'zbekiston Respublikasi Soliq kodeksi, 429-modda (Yer solig'i stavkalari) — "
-                "yer uchastkalarining toifasi, joylashuvi va maydoniga qarab yer solig'i stavkalarini belgilaydi."
+                "yer uchastkalarining toifasi, joylashuvi va maydoniga qarab yer solig'i stavkalalarini belgilaydi."
             )
         else:
             modda_info = (
@@ -1690,6 +1787,45 @@ def create_tools_for_user(
         except ValueError:
             return "Xatolik: Vaqt formati noto'g'ri. 'YYYY-MM-DD HH:MM:SS' formatidan foydalanish kerak."
 
+    def update_reminder(
+        reminder_id: int,
+        new_remind_at_iso: str | None = None,
+        new_text: str | None = None,
+        new_category: str | None = None,
+    ) -> str:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT remind_at, message, category FROM reminders WHERE id = ? AND user_id = ? AND is_sent = 0",
+                (reminder_id, user_id),
+            ).fetchone()
+            if not row:
+                return f"Xatolik: ID={reminder_id} raqamli faol eslatma topilmadi."
+
+            cur_time, cur_msg, cur_cat = row
+            final_time = cur_time
+            if new_remind_at_iso and new_remind_at_iso.strip():
+                try:
+                    dt = datetime.strptime(
+                        new_remind_at_iso.strip(), "%Y-%m-%d %H:%M:%S"
+                    ).replace(tzinfo=LOCAL_TZ)
+                    final_time = dt.strftime("%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    return "Xatolik: Yangi vaqt 'YYYY-MM-DD HH:MM:SS' formatida bo'lishi kerak."
+
+            final_msg = (new_text or cur_msg).strip()
+            final_cat = _normalize_category(new_category) if new_category else cur_cat
+
+            conn.execute(
+                "UPDATE reminders SET remind_at = ?, message = ?, category = ? WHERE id = ? AND user_id = ?",
+                (final_time, final_msg, final_cat, reminder_id, user_id),
+            )
+            conn.commit()
+
+        return (
+            f"Yangilandi [ID: {reminder_id} | {final_cat}]: '{final_msg}' "
+            f"eslatmasi {final_time} ga ko'chirildi/yangilandi."
+        )
+
     def list_reminders(category: str | None = None) -> str:
         with sqlite3.connect(DB_PATH) as conn:
             if category and category.lower() not in ("all", "barchasi", "hammasi"):
@@ -1738,6 +1874,11 @@ def create_tools_for_user(
             conn.commit()
 
         return f"Bekor qilindi: [ID: {reminder_id}] '{row[0]}' eslatmasi muvaffaqiyatli o'chirildi."
+
+    def save_russian_vocab_word(
+        ru_word: str, uz_meaning: str, example_ru: str = ""
+    ) -> str:
+        return add_russian_vocab(user_id, ru_word, uz_meaning, example_ru)
 
     def get_my_youtube_videos(section: str = "watch_later", limit: int = 10) -> str:
         try:
@@ -1827,22 +1968,130 @@ def create_tools_for_user(
 
     def create_excel_file(filename: str, sheet_title: str, rows_json: str) -> str:
         try:
-            rows = json.loads(rows_json)
+            raw_data = json.loads(rows_json)
+            if isinstance(raw_data, dict):
+                rows = raw_data.get("rows") or raw_data.get("data") or [raw_data]
+            elif isinstance(raw_data, list):
+                rows = raw_data
+            else:
+                rows = [[str(raw_data)]]
+
             wb = Workbook()
             ws = wb.active
-            ws.title = (sheet_title or "Sheet1")[:31]
+            ws.title = (sheet_title or "Jadval")[:31]
+            ws.views.sheetView[0].showGridLines = True
 
-            for row in rows:
-                if isinstance(row, list):
-                    ws.append(row)
-                else:
-                    ws.append([str(row)])
+            normalized_rows: list[list[Any]] = []
+            headers: list[str] = []
+
+            if rows and all(isinstance(r, dict) for r in rows):
+                for r in rows:
+                    for k in r.keys():
+                        if k not in headers:
+                            headers.append(str(k))
+                normalized_rows.append(headers)
+                for r in rows:
+                    normalized_rows.append([r.get(h, "") for h in headers])
+            else:
+                for r in rows:
+                    if isinstance(r, list):
+                        normalized_rows.append(r)
+                    elif isinstance(r, dict):
+                        normalized_rows.append(list(r.values()))
+                    else:
+                        normalized_rows.append([r])
+
+            header_fill = PatternFill(
+                start_color="1F4E78", end_color="1F4E78", fill_type="solid"
+            )
+            header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+            total_fill = PatternFill(
+                start_color="E9EDF4", end_color="E9EDF4", fill_type="solid"
+            )
+            total_font = Font(name="Calibri", size=11, bold=True, color="000000")
+            body_font = Font(name="Calibri", size=11, bold=False, color="111111")
+
+            thin_side = Side(border_style="thin", color="BFBFBF")
+            cell_border = Border(
+                left=thin_side, right=thin_side, top=thin_side, bottom=thin_side
+            )
+
+            col_widths: dict[int, int] = {}
+
+            for r_idx, row_vals in enumerate(normalized_rows, start=1):
+                is_header = r_idx == 1 and len(normalized_rows) > 1
+                first_cell_str = str(row_vals[0]).lower() if row_vals else ""
+                is_total_row = r_idx > 1 and any(
+                    w in first_cell_str for w in ("jami", "umumiy", "total", "итого")
+                )
+
+                for c_idx, val in enumerate(row_vals, start=1):
+                    cell_val = val
+                    if isinstance(val, str):
+                        s_val = val.strip()
+                        if s_val.startswith("="):
+                            cell_val = s_val
+                        else:
+                            num_candidate = s_val.replace(" ", "")
+                            if re.fullmatch(r"-?\d+(?:[.,]\d+)?", num_candidate):
+                                try:
+                                    num_f = float(num_candidate.replace(",", "."))
+                                    cell_val = (
+                                        int(num_f) if num_f.is_integer() else num_f
+                                    )
+                                except ValueError:
+                                    pass
+
+                    cell = ws.cell(row=r_idx, column=c_idx, value=cell_val)
+                    cell.border = cell_border
+
+                    if is_header:
+                        cell.fill = header_fill
+                        cell.font = header_font
+                        cell.alignment = Alignment(
+                            horizontal="center", vertical="center", wrap_text=True
+                        )
+                    elif is_total_row:
+                        cell.fill = total_fill
+                        cell.font = total_font
+                        cell.alignment = Alignment(
+                            horizontal="right"
+                            if isinstance(cell_val, (int, float))
+                            or (isinstance(cell_val, str) and cell_val.startswith("="))
+                            else "left",
+                            vertical="center",
+                        )
+                    else:
+                        cell.font = body_font
+                        cell.alignment = Alignment(
+                            horizontal="right"
+                            if isinstance(cell_val, (int, float))
+                            or (isinstance(cell_val, str) and cell_val.startswith("="))
+                            else "left",
+                            vertical="center",
+                        )
+
+                    if isinstance(cell_val, (int, float)) or (
+                        isinstance(cell_val, str) and cell_val.startswith("=")
+                    ):
+                        cell.number_format = "#,##0.##"
+
+                    disp_len = len(str(cell_val)) if cell_val is not None else 0
+                    col_widths[c_idx] = max(
+                        col_widths.get(c_idx, 10), min(disp_len + 5, 42)
+                    )
+
+                ws.row_dimensions[r_idx].height = 24 if is_header else 20
+
+            for c_idx, width in col_widths.items():
+                col_letter = get_column_letter(c_idx)
+                ws.column_dimensions[col_letter].width = width
 
             buf = io.BytesIO()
             wb.save(buf)
             safe_name = _safe_filename(filename, ".xlsx")
             generated_files.append((safe_name, buf.getvalue()))
-            return f"Excel fayl '{safe_name}' muvaffaqiyatli yaratildi va yuborish navbatiga qo'shildi."
+            return f"Excel fayl '{safe_name}' chiroyli jadval va formulalar bilan yaratildi."
         except Exception as e:
             return f"Excel fayl yaratishda xatolik: {e}"
 
@@ -1899,8 +2148,10 @@ def create_tools_for_user(
 
     return [
         set_reminder,
+        update_reminder,
         list_reminders,
         delete_reminder,
+        save_russian_vocab_word,
         calculate_vat_and_depreciation,
         get_my_youtube_videos,
         download_from_my_youtube,
@@ -2210,6 +2461,21 @@ async def youtube_subscription_watcher():
         await asyncio.sleep(max(120, YT_WATCH_INTERVAL_SEC))
 
 
+def _reminder_action_keyboard(reminder_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⏰ +15 daqiqa", callback_data=f"rem_snooze:{reminder_id}:15"
+                ),
+                InlineKeyboardButton(
+                    text="🗑 O'chirish", callback_data=f"rem_del:{reminder_id}"
+                ),
+            ]
+        ]
+    )
+
+
 async def reminder_scheduler():
     while True:
         try:
@@ -2230,6 +2496,7 @@ async def reminder_scheduler():
                 for r_id, user_id, remind_at_str, msg_text, category, is_daily in due_reminders:
                     prefix = "Kunlik eslatma" if is_daily else "Rejalashtirilgan eslatma"
                     alert_text = f"Janob, [{category}] {prefix.lower()} vaqti keldi: {msg_text}"
+                    kb = _reminder_action_keyboard(r_id)
                     try:
                         voice_bytes = (
                             await text_to_speech(alert_text)
@@ -2241,10 +2508,17 @@ async def reminder_scheduler():
                                 voice_bytes, filename="jarvis_reminder.mp3"
                             )
                             await bot.send_voice(
-                                chat_id=user_id, voice=voice_file, caption=alert_text
+                                chat_id=user_id,
+                                voice=voice_file,
+                                caption=alert_text[:1000],
+                                reply_markup=kb,
                             )
                         else:
-                            await bot.send_message(chat_id=user_id, text=f"⏰ {alert_text}")
+                            await bot.send_message(
+                                chat_id=user_id,
+                                text=f"⏰ {alert_text}",
+                                reply_markup=kb,
+                            )
 
                         if is_daily:
                             next_dt = datetime.strptime(
@@ -2376,7 +2650,6 @@ async def text_to_speech(
 
 
 async def speak_russian_slow_and_normal(message: Message, ru_text: str):
-    """Ruscha iborani avval sekin (-20%), keyin odatiy (+0%) tezlikda yuboradi."""
     clean = (ru_text or "").strip()
     if not clean:
         return
@@ -2510,6 +2783,52 @@ async def send_jarvis_reply(message: Message, reply_text: str, force_voice: bool
 
 
 # --- 9. Telegram Handlerlar ---
+@dp.callback_query(F.data.startswith("rem_snooze:"))
+async def cb_reminder_snooze(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        await callback.answer("Noto'g'ri buyruq.", show_alert=True)
+        return
+    rem_id = int(parts[1])
+    mins = int(parts[2])
+    new_dt = (datetime.now(LOCAL_TZ) + timedelta(minutes=mins)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE reminders SET remind_at = ?, is_sent = 0 WHERE id = ? AND user_id = ?",
+            (new_dt, rem_id, callback.from_user.id),
+        )
+        conn.commit()
+    await callback.answer(f"+{mins} daqiqaga ko'chirildi", show_alert=False)
+    if callback.message:
+        await callback.message.answer(
+            f"⏰ Eslatma [ID: {rem_id}] {mins} daqiqaga ({new_dt}) ko'chirildi, Janob.",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+
+
+@dp.callback_query(F.data.startswith("rem_del:"))
+async def cb_reminder_delete(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2:
+        await callback.answer("Noto'g'ri buyruq.", show_alert=True)
+        return
+    rem_id = int(parts[1])
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "DELETE FROM reminders WHERE id = ? AND user_id = ?",
+            (rem_id, callback.from_user.id),
+        )
+        conn.commit()
+    await callback.answer("O'chirildi", show_alert=False)
+    if callback.message:
+        await callback.message.answer(
+            f"🗑 Eslatma [ID: {rem_id}] o'chirildi, Janob.",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     user_id = message.from_user.id
@@ -2518,10 +2837,10 @@ async def cmd_start(message: Message):
     set_pending_tax_calc(user_id, False)
 
     welcome_text = (
-        "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha yangilangan modullar bilan ishga tushirildi: "
-        "lex.uz asosidagi soliq kalkulyatori va modda mazmuni, Unicode (.ttf) PDF generatori, sekin va odatiy tezlikdagi rus tili talaffuzi, "
-        "har soatda YouTube obunalari va jonli translyatsiyalar tahlili, kundalik brifing, "
-        "ishonchli ochiq kutubxonalardan PDF kitob yuklash, rasm/video/hujjat tahlili hamda rasmiy manbalar tayyor."
+        "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha kengaytirilgan modullar bilan ishga tushirildi: "
+        "lex.uz asosidagi soliq kalkulyatori, formatlangan va formulali Excel (.xlsx) generatori hamda .xlsx fayl tekshiruvchi/tuzatuvchi, "
+        "Unicode (.ttf) PDF va .py kod generatori, rus tili darslari (/rus, /rus_lugat, /rus_test) hamda ovozli talaffuz tahlili, "
+        "eslatmalarni ko'chirish va tugmali boshqaruv, YouTube obuna/jonli efir nazorati, kundalik brifing va /backup zaxirasi tayyor."
     )
     save_message_to_db(user_id, "model", welcome_text)
     await send_jarvis_reply(message, welcome_text, force_voice=True)
@@ -2532,6 +2851,23 @@ async def cmd_clear(message: Message):
     clear_history_in_db(message.from_user.id)
     await message.answer(
         "Suhbat xotirasi tozalandi, Janob.", reply_markup=MAIN_MENU_KEYBOARD
+    )
+
+
+@dp.message(Command("backup"))
+async def cmd_backup(message: Message):
+    if not os.path.exists(DB_PATH):
+        await message.answer(
+            "Baza fayli topilmadi, Janob.", reply_markup=MAIN_MENU_KEYBOARD
+        )
+        return
+    with open(DB_PATH, "rb") as f:
+        db_bytes = f.read()
+    stamp = datetime.now(LOCAL_TZ).strftime("%Y%m%d_%H%M")
+    await message.answer_document(
+        document=BufferedInputFile(db_bytes, filename=f"jarvis_backup_{stamp}.db"),
+        caption="🗄 J.A.R.V.I.S. SQLite baza zaxirasi tayyor, Janob.",
+        reply_markup=MAIN_MENU_KEYBOARD,
     )
 
 
@@ -2590,8 +2926,8 @@ async def cmd_russian_lesson(message: Message):
         f"5) Oxirgi qatorda FAQAT talaffuz qilinadigan ruscha asosiy iborani 'RUS_AUDIO:' belgisidan keyin alohida yoz."
     )
     try:
-        response, _, _ = await send_message_with_fallback(
-            user_id, prompt, use_custom_tools=False, enable_google_search=False
+        response, generated_files, _ = await send_message_with_fallback(
+            user_id, prompt, use_custom_tools=True, enable_google_search=False
         )
         raw = response.text or ""
         ru_phrase = ""
@@ -2609,8 +2945,52 @@ async def cmd_russian_lesson(message: Message):
         save_message_to_db(user_id, "model", reply_text)
 
         await send_jarvis_reply(message, reply_text)
+        if generated_files:
+            await send_generated_files(message, generated_files)
         if ru_phrase:
             await speak_russian_slow_and_normal(message, ru_phrase)
+    except Exception as e:
+        await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
+
+
+@dp.message(Command("rus_lugat"))
+async def cmd_russian_vocab(message: Message):
+    items = get_russian_vocab_list(message.from_user.id, limit=25)
+    if not items:
+        await message.answer(
+            "Ruscha lug'at daftaringizda hali so'zlar yo'q, Janob. /rus buyrug'i bilan dars boshlang.",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+        return
+    lines = ["📖 Sizning ruscha lug'at daftaringiz (oxirgi 25 ta):"]
+    for idx, (_, ru_w, uz_m, ex_ru) in enumerate(items, start=1):
+        ex_part = f"\n   Misol: {ex_ru}" if ex_ru else ""
+        lines.append(f"{idx}. <b>{html.escape(ru_w)}</b> — {html.escape(uz_m)}{html.escape(ex_part)}")
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=MAIN_MENU_KEYBOARD)
+
+
+@dp.message(Command("rus_test"))
+async def cmd_russian_test(message: Message):
+    user_id = message.from_user.id
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    vocab_rows = get_russian_vocab_list(user_id, limit=12)
+    vocab_ctx = (
+        "O'rganilgan so'zlar: "
+        + ", ".join(f"{r[1]} ({r[2]})" for r in vocab_rows)
+        if vocab_rows
+        else "Boshlang'ich kundalik ruscha so'zlar va iboralar."
+    )
+    prompt = (
+        f"Janob uchun tezkor 3 savoldan iborat rus tili mini-test tuz.\n"
+        f"{vocab_ctx}\n"
+        f"Savollar tarjima, to'g'ri shaklni tanlash va qisqa gap tuzish ko'rinishida bo'lsin. "
+        f"Javoblarni keyingi xabarda yozib yuborishni ayt."
+    )
+    try:
+        response, _, _ = await send_message_with_fallback(
+            user_id, prompt, use_custom_tools=False, enable_google_search=False
+        )
+        await send_jarvis_reply(message, response.text or "Test tayyorlanmadi.")
     except Exception as e:
         await message.answer(f"Uzr so‘rayman, Janob. {e}", reply_markup=MAIN_MENU_KEYBOARD)
 
@@ -2645,12 +3025,13 @@ async def handle_document(message: Message):
     mime_type = doc.mime_type or ""
 
     is_docx = ext == ".docx" or mime_type == DOCX_MIME
+    is_xlsx = ext == ".xlsx" or mime_type == XLSX_MIME
     gemini_mime = SUPPORTED_DOC_MIMES.get(mime_type) or SUPPORTED_EXTENSIONS.get(ext)
 
-    if not is_docx and not gemini_mime:
+    if not is_docx and not is_xlsx and not gemini_mime:
         await message.answer(
             f"Uzr so‘rayman, Janob. '{file_name}' fayl formati qo‘llab-quvvatlanmaydi. "
-            "PDF, Word (.docx), TXT, CSV, MD, JSON yoki dastur kodlari (.py, .js, .html) fayllarini yuborishingiz mumkin.",
+            "Excel (.xlsx), PDF, Word (.docx), TXT, CSV, MD, JSON yoki kod fayllarini (.py, .js, .html) yuborishingiz mumkin.",
             reply_markup=MAIN_MENU_KEYBOARD,
         )
         return
@@ -2672,10 +3053,30 @@ async def handle_document(message: Message):
         prompt_text = (
             message.caption
             if message.caption
-            else f"'{file_name}' hujjatini diqqat bilan o‘qib chiq, asosiy mazmuni va muhim nuqtalarini tahlil qil."
+            else f"'{file_name}' faylini tekshir, formulalar yoki ma'lumotlardagi xatolarni aniqla va kerak bo'lsa tuzatilgan fayl yarat."
         )
 
-        if is_docx:
+        if is_xlsx:
+            extracted_xlsx = await asyncio.to_thread(
+                extract_text_and_formulas_from_xlsx, doc_bytes
+            )
+            if not extracted_xlsx.strip():
+                await message.answer(
+                    f"Janob, '{file_name}' Excel jadvali bo‘sh ko‘rinadi.",
+                    reply_markup=MAIN_MENU_KEYBOARD,
+                )
+                return
+            full_prompt = (
+                f"Excel fayl nomi: {file_name}\n"
+                f"Foydalanuvchi buyrug'i: {prompt_text}\n\n"
+                f"--- EXCEL KATALARI VA FORMULALARI ---\n{extracted_xlsx}\n\n"
+                f"Vazifa: Jadvaldagi formulalar, hisob-kitoblar va xatolarni tekshir; "
+                f"xato yoki yaxshilash imkoni bo'lsa create_excel_file orqali tuzatilgan yangi .xlsx fayl tayyorla."
+            )
+            response, generated_files, _ = await send_message_with_fallback(
+                user_id, full_prompt, use_custom_tools=True, enable_google_search=False
+            )
+        elif is_docx:
             extracted_text = await asyncio.to_thread(extract_text_from_docx, doc_bytes)
             if not extracted_text.strip():
                 await message.answer(
@@ -2742,8 +3143,9 @@ async def handle_voice(message: Message):
             [
                 audio_part,
                 "Foydalanuvchining ovozli xabarini tingla va unga J.A.R.V.I.S. sifatida qisqa, tabiiy va aniq javob ber. "
+                "Agar foydalanuvchi ruscha gapirgan yoki rus tili mashqi yuborgan bo'lsa, talaffuz va grammatikani muloyim tahlil qilib, to'g'ri ruscha variantni ko'rsat. "
                 "Ovozli o'qishga qulay bo'lishi uchun ortiqcha belgilarsiz gapir. "
-                "Agar eslatma qo'yish, fayl yaratish yoki YouTube akkauntdan video olish/tahlil qilish so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
+                "Agar eslatma qo'yish/o'zgartirish, fayl yaratish yoki YouTube akkauntdan video olish/tahlil qilish so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
             ],
             use_custom_tools=True,
             enable_google_search=False,
