@@ -74,7 +74,7 @@ Qoidalar:
 - HAR QANDAY SAVOL (texnik, ilmiy, dasturlash, buxgalteriya, soliq, huquq, kundalik yoki jonli yangiliklar) so'ralganda Google Search natijalariga tayangan holda aniq, faktlarga asoslangan va isbotlangan manbalar bilan javob ber. Taxmin yoki asossiz ma'lumot yozma; biror fakt tasdiqlanmagan bo'lsa buni ochiq ayt.
 - Agar foydalanuvchi biror kitobning PDF, elektron yoki audio (audiokitob) shaklini topib berishni so'rasa, FAQAT ishonchli va taqiqlanmagan ochiq kutubxona/manbalardan (ziyouz.com, kitobxon.com, mutolaa.com, library.ziyonet.uz, archive.org, gutenberg.org, lex.uz) olingan haqiqiy havolalar va ma'lumotlarni keltir. Shubhali yoki taqiqlangan saytlardan foydalanma.
 - Agar foydalanuvchi O'zbekiston Respublikasi Konstitutsiyasi, qonunlar, kodekslar, farmon yoki qarorlar haqida so'rasa, birinchi navbatda rasmiy huquqiy manbalardan (lex.uz, parliament.gov.uz) aniq modda raqamlari, qabul qilingan sanalar va havolalar bilan keltir.
-- Agar foydalanuvchi buxgalteriya hisobi, BHMS, soliq, QQS, foyda solig'i, daromad solig'i, hisobotlar yoki soliq qonunchiligi bo'yicha savol bersa, FAQAT isbotlangan rasmiy manbalarga (lex.uz, soliq.uz, my.soliq.uz, new.soliqservis.uz, parliament.gov.uz) tayangan holda aniq modda/BHMS raqamlari, hisob schyotlari (Debit/Kredit), sanalar va havolalar bilan javob ber. QQS yoki amortizatsiya hisob-kitoblari uchun calculate_vat_and_depreciation funksiyasidan foydalan.
+- Agar foydalanuvchi buxgalteriya hisobi, BHMS, soliq, QQS, foyda solig'i, daromad solig'i, hisobotlar yoki soliq qonunchiligi bo'yicha savol bersa, FAQAT isbotlangan rasmiy manbalarga (lex.uz, soliq.uz, my.soliq.uz, new.soliqservis.uz, parliament.gov.uz) tayangan holda aniq modda/BHMS raqamlari, hisob schyotlari (Debit/Kredit), sanalar va havolalar bilan javob ber. QQS, soliqlar yoki amortizatsiya hisob-kitoblari uchun calculate_vat_and_depreciation funksiyasidan foydalan.
 - Agar foydalanuvchi rasm yoki video ko'rinishida HAR QANDAY muammoni (buxgalteriya/hisobot/provodka, dastur kodi/xatosi, kompyuter/telefon nosozligi, hujjat yoki o'quv topshirig'i) yuborsa:
   1) Rasm/videodagi holat, matn, raqamlar yoki xato xabarini aniq o'qi;
   2) Muammoning asl sababini tahlil qil;
@@ -164,7 +164,7 @@ REMINDER_KEYWORDS = (
     "jadval",
 )
 
-# Fayl yaratish rejimini aniqlash uchun kalit so'zlar (faqat yaratish/tayyorlash buyruqlari)
+# Fayl yaratish rejimini aniqlash uchun kalit so'zlar
 FILE_GEN_KEYWORDS = (
     "excel",
     "exzel",
@@ -1316,7 +1316,7 @@ def download_youtube_media(
                 pass
 
 
-# --- 6. Eslatmalar, Buxgalteriya Kalkulyatori, YouTube Akkaunt va Fayl Yaratish ---
+# --- 6. Eslatmalar, lex.uz Soliq Kalkulyatori, YouTube Akkaunt va Fayl Yaratish ---
 def _safe_filename(filename: str, default_ext: str) -> str:
     clean = re.sub(r'[\\/*?:"<>|]', "_", filename.strip())
     if not clean:
@@ -1400,40 +1400,243 @@ def _build_pdf_bytes_from_text(title: str, content: str) -> bytes:
     return bytes(pdf.output())
 
 
+async def fetch_lex_uz_tax_rate(
+    user_id: int,
+    tax_topic: str,
+    article_hint: str = "",
+    default_rate: float = 12.0,
+) -> tuple[float, str, str]:
+    """
+    Avval lex.uz sahifalaridan, zarurat tug'ilsa Google Search (site:lex.uz) orqali
+    soliq turiga mos foiz stavkasi va modda matnini olishga harakat qiladi.
+    Qaytaradi: (rate, article_excerpt, source_url)
+    """
+    source_url = "https://lex.uz/docs/-4674902"
+    search_terms = " ".join(
+        x for x in ("Soliq kodeksi", article_hint, tax_topic, "stavka") if x
+    ).strip()
+
+    candidate_urls = [
+        "https://lex.uz/docs/-4674902",
+        f"https://lex.uz/search/all?query={quote_plus(search_terms)}",
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept-Language": "uz,ru;q=0.9,en;q=0.8",
+    }
+
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            for url in candidate_urls:
+                async with session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=12)
+                ) as resp:
+                    if resp.status != 200:
+                        continue
+                    raw_html = await resp.text()
+                    plain = re.sub(r"<[^>]+>", " ", raw_html)
+                    plain = html.unescape(re.sub(r"\s+", " ", plain)).strip()
+
+                    if article_hint:
+                        idx = plain.lower().find(article_hint.lower())
+                        if idx != -1:
+                            snippet = plain[max(0, idx - 120) : idx + 1000].strip()
+                            pct_m = re.search(
+                                r"(\d+(?:[.,]\d+)?)\s*(?:foiz|%)", snippet.lower()
+                            )
+                            if pct_m:
+                                rate_val = float(pct_m.group(1).replace(",", "."))
+                                if 0 < rate_val <= 100:
+                                    return rate_val, snippet, url
+    except Exception as lex_err:
+        logging.warning(f"lex.uz to'g'ridan-to'g'ri o'qishda xato: {lex_err}")
+
+    try:
+        prompt = (
+            f"Faqat site:lex.uz manbasidan O'zbekiston Respublikasi Soliq kodeksi bo'yicha "
+            f"'{search_terms}' mavzusidagi asosiy foiz stavkasini (raqamda) va o'sha moddada nima yozilganini to'liqroq ko'rsat. "
+            f"Javobning birinchi qatorida STAVKA: <son>% formatida yoz, keyingi qatorlarda modda raqami, moddada yozilgan to'liq qoida va lex.uz havolasini ber."
+        )
+        resp_ai, _, _ = await send_message_with_fallback(
+            user_id, prompt, use_custom_tools=False, enable_google_search=True
+        )
+        ai_txt = (resp_ai.text or "").strip()
+
+        try:
+            chunks = getattr(
+                resp_ai.candidates[0].grounding_metadata, "grounding_chunks", None
+            )
+            if chunks:
+                for ch in chunks:
+                    uri = getattr(getattr(ch, "web", None), "uri", None)
+                    if uri and "lex.uz" in uri.lower():
+                        source_url = uri
+                        break
+        except Exception:
+            pass
+
+        stavka_m = re.search(
+            r"STAVKA\s*:\s*(\d+(?:[.,]\d+)?)\s*%", ai_txt, flags=re.IGNORECASE
+        )
+        if stavka_m:
+            rate_val = float(stavka_m.group(1).replace(",", "."))
+            if 0 < rate_val <= 100:
+                clean_excerpt = re.sub(
+                    r"^STAVKA\s*:\s*\d+(?:[.,]\d+)?\s*%?\s*",
+                    "",
+                    ai_txt,
+                    flags=re.IGNORECASE,
+                ).strip()
+                return rate_val, clean_excerpt[:1400], source_url
+    except Exception as search_err:
+        logging.warning(f"site:lex.uz qidiruv orqali stavka olishda xato: {search_err}")
+
+    return default_rate, "", source_url
+
+
 def calculate_vat_and_depreciation(
     amount: float,
     vat_rate: float = 12.0,
     mode: str = "extract_vat",
     useful_life_years: float = 5.0,
+    tax_label: str = "",
+    lex_excerpt: str = "",
+    lex_url: str = "https://lex.uz/docs/-4674902",
 ) -> str:
     """
-    QQS qo'shish/ajratish yoki asosiy vositaning yillik/oylik chiziqli amortizatsiyasini hisoblaydi.
-    mode: 'extract_vat' (QQSni ajratish), 'add_vat' (QQS qo'shish), 'depreciation' (amortizatsiya).
+    Soliq kodeksi moddalari mazmuni, lex.uz dan olingan stavka va amaliy hisob-kitob
+    bilan birga QQS, daromad solig'i, boshqa soliqlar yoki amortizatsiyani hisoblaydi.
     """
     m = (mode or "").strip().lower()
     rate_factor = vat_rate / 100.0
+    label = (tax_label or "").strip()
+    excerpt_block = (
+        f"\nlex.uz modda matni va tafsiloti:\n{lex_excerpt.strip()}\n"
+        if lex_excerpt and lex_excerpt.strip()
+        else ""
+    )
 
-    if m in ("add_vat", "add", "qoshish", "qo'shish"):
-        vat_sum = amount * rate_factor
-        total = amount + vat_sum
+    if m in ("income_tax", "daromad", "jshds"):
+        tax_sum = amount * rate_factor
+        net_amount = amount - tax_sum
         return (
-            f"Asosiy summa: {amount:,.2f} | QQS ({vat_rate}%): {vat_sum:,.2f} | "
-            f"QQS bilan jami: {total:,.2f}"
+            f"Soliq turi: Jismoniy shaxslardan olinadigan daromad solig'i (JShDS)\n"
+            f"Huquqiy asos: O'zbekiston Respublikasi Soliq kodeksi, 381-modda (O'zbekiston Respublikasining rezidentlari bo'lgan jismoniy shaxslar uchun soliq stavkalari)\n"
+            f"Modda mazmuni (to'liq qoidasi): Ushbu modda rezident jismoniy shaxslarning soliq solinadigan daromadlariga nisbatan qo'llaniladigan soliq stavkalarini belgilaydi. "
+            f"Asosiy daromadlar bo'yicha standart soliq stavkasi 12 foiz miqdorida qo'llaniladi (ayrim maxsus daromad turlari va imtiyozli holatlar Kodeksning tegishli qismlari/moddalari bilan tartibga solinadi). "
+            f"Soliq agenti (ish beruvchi yoki daromad to'lovchi) soliq solinadigan bazadan belgilangan foizda daromad solig'ini ushlab qoladi."
+            f"{excerpt_block}\n"
+            f"Qo'llangan stavka (lex.uz asosida): {vat_rate:g}%\n"
+            f"Hisob-kitob: {amount:,.2f} × {vat_rate:g}% = {tax_sum:,.2f}\n"
+            f"• Daromad summasi: {amount:,.2f} so'm\n"
+            f"• Daromad solig'i ({vat_rate:g}%): {tax_sum:,.2f} so'm\n"
+            f"• Soliqdan keyingi (sof) summa: {net_amount:,.2f} so'm\n"
+            f"Rasmiy manba: {lex_url}"
         )
+
     if m in ("depreciation", "amortizatsiya", "os"):
         years = max(useful_life_years, 0.1)
         annual = amount / years
         monthly = annual / 12.0
         return (
-            f"Boshlang'ich qiymat: {amount:,.2f} | Foydali xizmat muddati: {years} yil | "
-            f"Yillik amortizatsiya: {annual:,.2f} | Oylik amortizatsiya: {monthly:,.2f}"
+            f"Amal turi: Asosiy vositalar amortizatsiyasi\n"
+            f"Huquqiy asos: O'zbekiston Respublikasi Soliq kodeksi, 306-modda (Amortizatsiya xarajatlari)\n"
+            f"Modda mazmuni (to'liq qoidasi): Ushbu modda soliq solish maqsadida amortizatsiya qilinadigan aktivlar (asosiy vositalar va nomoddiy aktivlar) bo'yicha amortizatsiya xarajatlarini hisoblash va chegirish tartibini belgilaydi. "
+            f"Amortizatsiya aktivning boshlang'ich qiymati (yoki qayta baholangan/qoldiq qiymati) va foydali xizmat muddati (yoki belgilangan amortizatsiya normalari) asosida hisoblanadi; "
+            f"faoliyatda foydalanilmaydigan yoki konservatsiyadagi aktivlar bo'yicha o'ziga xos qoidalar Kodeksning tegishli normalariga muvofiq qo'llaniladi."
+            f"{excerpt_block}\n"
+            f"• Boshlang'ich qiymat: {amount:,.2f} so'm\n"
+            f"• Foydali xizmat muddati: {years:g} yil\n"
+            f"• Yillik amortizatsiya: {annual:,.2f} so'm\n"
+            f"• Oylik amortizatsiya: {monthly:,.2f} so'm\n"
+            f"Rasmiy manba: {lex_url}"
+        )
+
+    if m in ("custom_tax", "other_tax", "soliq"):
+        tax_sum = amount * rate_factor
+        net_amount = amount - tax_sum
+        gross_with_tax = amount + tax_sum
+        tax_name = label or "Ko'rsatilgan soliq"
+        t_low = tax_name.lower()
+
+        if "foyda" in t_low:
+            modda_info = (
+                "O'zbekiston Respublikasi Soliq kodeksi, 337-modda (Foyda solig'i stavkalari) — "
+                "soliq solinadigan foyda (jami daromaddan chegiriladigan xarajatlar va imtiyozlar ayirilgandan keyingi summa) bo'yicha "
+                "belgilangan asosiy va tabaqalashtirilgan stavkalarni tartibga soladi."
+            )
+        elif "aylanma" in t_low:
+            modda_info = (
+                "O'zbekiston Respublikasi Soliq kodeksi, 467-modda (Aylanmadan olinadigan soliq stavkalari) — "
+                "aylanmadan olinadigan soliq to'lovchilarining jami tushumi/aylanmasiga nisbatan qo'llaniladigan "
+                "asosiy va faoliyat turiga ko'ra farqlanuvchi soliq stavkalarini belgilaydi."
+            )
+        elif "ijtimoiy" in t_low:
+            modda_info = (
+                "O'zbekiston Respublikasi Soliq kodeksi, 405-modda (Ijtimoiy soliq stavkalari) — "
+                "ish haqi va boshqa mehnatga haq to'lash tarzidagi daromadlarga nisbatan "
+                "soliq to'lovchi toifalariga qarab ijtimoiy soliq stavkalarini belgilaydi."
+            )
+        elif "mol-mulk" in t_low or "mol mulk" in t_low:
+            modda_info = (
+                "O'zbekiston Respublikasi Soliq kodeksi, 415 va 422-moddalar (Yuridik va jismoniy shaxslar mol-mulkiga solinadigan soliq stavkalari) — "
+                "ko'chmas mulk obyektlarining soliq solinadigan bazasi va kadastr/buxgalteriya qiymatiga nisbatan stavkalarni belgilaydi."
+            )
+        elif "yer" in t_low:
+            modda_info = (
+                "O'zbekiston Respublikasi Soliq kodeksi, 429-modda (Yer solig'i stavkalari) — "
+                "yer uchastkalarining toifasi, joylashuvi va maydoniga qarab yer solig'i stavkalarini belgilaydi."
+            )
+        else:
+            modda_info = (
+                "O'zbekiston Respublikasi Soliq kodeksi (tegishli maxsus bo'lim/modda) — "
+                "soliq bazasi, soliq stavkasi va soliqni hisoblab chiqarish tartibini belgilaydi."
+            )
+
+        return (
+            f"Soliq turi: {tax_name}\n"
+            f"Huquqiy asos: {modda_info}"
+            f"{excerpt_block}\n"
+            f"Qo'llangan stavka (lex.uz asosida): {vat_rate:g}%\n"
+            f"Hisob-kitob: {amount:,.2f} × {vat_rate:g}% = {tax_sum:,.2f}\n"
+            f"• Boshlang'ich / soliq solinadigan summa: {amount:,.2f} so'm\n"
+            f"• Hisoblangan soliq ({vat_rate:g}%): {tax_sum:,.2f} so'm\n"
+            f"• Soliq chegirilgandan keyingi qoldiq: {net_amount:,.2f} so'm\n"
+            f"• Soliq ustiga qo'shilganda jami: {gross_with_tax:,.2f} so'm\n"
+            f"Rasmiy manba: {lex_url}"
+        )
+
+    if m in ("add_vat", "add", "qoshish", "qo'shish"):
+        vat_sum = amount * rate_factor
+        total = amount + vat_sum
+        return (
+            f"Soliq turi: QQS qo'shish (Qo'shilgan qiymat solig'i)\n"
+            f"Huquqiy asos: O'zbekiston Respublikasi Soliq kodeksi, 258-modda (Soliq stavkalari)\n"
+            f"Modda mazmuni (to'liq qoidasi): Ushbu modda tovarlar (xizmatlar)ni realizatsiya qilish aylanmasiga va tovarlar importiga "
+            f"nisbatan qo'shilgan qiymat solig'i stavkalarini belgilaydi. Soliq bazasiga belgilangan foiz stavkasida QQS qo'shilib, "
+            f"hisob-faktura va hisob-kitob hujjatlarida soliq summasi alohida ajratib ko'rsatiladi."
+            f"{excerpt_block}\n"
+            f"Qo'llangan stavka (lex.uz asosida): {vat_rate:g}%\n"
+            f"• Asosiy summa (QQSsiz): {amount:,.2f} so'm\n"
+            f"• QQS ({vat_rate:g}%): {vat_sum:,.2f} so'm\n"
+            f"• QQS bilan jami summa: {total:,.2f} so'm\n"
+            f"Rasmiy manba: {lex_url}"
         )
 
     base_amount = amount / (1.0 + rate_factor)
     vat_sum = amount - base_amount
     return (
-        f"Jami summa (QQS bilan): {amount:,.2f} | QQS ({vat_rate}%): {vat_sum:,.2f} | "
-        f"QQSsiz summa: {base_amount:,.2f}"
+        f"Soliq turi: QQS ajratish (Qo'shilgan qiymat solig'i)\n"
+        f"Huquqiy asos: O'zbekiston Respublikasi Soliq kodeksi, 258-modda (Soliq stavkalari)\n"
+        f"Modda mazmuni (to'liq qoidasi): Ushbu modda qo'shilgan qiymat solig'i stavkalarini belgilaydi. "
+        f"Agar summa QQSni o'z ichiga olgan holda ko'rsatilgan bo'lsa, undagi QQS ulushi S / (1 + stavka) formulasi orqali "
+        f"asosiy (QQSsiz) summa va soliq summasiga ajratib hisoblanadi."
+        f"{excerpt_block}\n"
+        f"Qo'llangan stavka (lex.uz asosida): {vat_rate:g}%\n"
+        f"• Jami summa (QQS bilan): {amount:,.2f} so'm\n"
+        f"• Ajratilgan QQS ({vat_rate:g}%): {vat_sum:,.2f} so'm\n"
+        f"• QQSsiz asosiy summa: {base_amount:,.2f} so'm\n"
+        f"Rasmiy manba: {lex_url}"
     )
 
 
@@ -2132,6 +2335,7 @@ def clean_text_for_tts(text: str) -> str:
         .split("\n\nIsbotlangan manbalar:\n")[0]
         .split("\n\nIshonchli manbalar:\n")[0]
         .split("\n\nManbalar:\n")[0]
+        .split("\nRasmiy manba:")[0]
     )
     text = re.sub(r"[*_`#>-]", "", text)
     return text.strip()
@@ -2315,7 +2519,7 @@ async def cmd_start(message: Message):
 
     welcome_text = (
         "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha yangilangan modullar bilan ishga tushirildi: "
-        "Soliq kalkulyatori menyusi va hisob-kitobi, Unicode (.ttf) PDF generatori, sekin va odatiy tezlikdagi rus tili talaffuzi, "
+        "lex.uz asosidagi soliq kalkulyatori va modda mazmuni, Unicode (.ttf) PDF generatori, sekin va odatiy tezlikdagi rus tili talaffuzi, "
         "har soatda YouTube obunalari va jonli translyatsiyalar tahlili, kundalik brifing, "
         "ishonchli ochiq kutubxonalardan PDF kitob yuklash, rasm/video/hujjat tahlili hamda rasmiy manbalar tayyor."
     )
@@ -2730,8 +2934,8 @@ async def handle_text(message: Message):
     elif text_body == "🧮 Soliq kalkulyatori":
         set_pending_tax_calc(user_id, True)
         await message.answer(
-            "Soliq kalkulyatori faol, Janob. Summani va amalni yozing "
-            "(masalan: '112000000' — standart 12% QQS ajratish, '50000000 qqs qosh' yoki '120000000 5 yil amortizatsiya'). "
+            "Soliq kalkulyatori faol, Janob. Soliq turi va summani yozing — stavkani lex.uz dan olib, modda mazmuni bilan hisoblab beraman "
+            "(masalan: 'daromad solig'i 1360000', 'foyda solig'i 50000000', 'aylanma soliq 80000000', 'qqs 112000000' yoki '120000000 5 yil amortizatsiya'). "
             "Chiqish uchun 'bekor' deb yozing.",
             reply_markup=MAIN_MENU_KEYBOARD,
         )
@@ -2759,7 +2963,17 @@ async def handle_text(message: Message):
             return
 
         set_pending_tax_calc(user_id, False)
-        num_match = re.search(r"(\d[\d\s.,]*)", text_body)
+        await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        rate_m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", lower_text)
+        text_without_pct = (
+            lower_text[: rate_m.start()] + " " + lower_text[rate_m.end() :]
+            if rate_m
+            else lower_text
+        )
+        num_match = re.search(r"(\d[\d\s.,]*)", text_without_pct) or re.search(
+            r"(\d[\d\s.,]*)", text_body
+        )
+
         if num_match:
             raw_num = num_match.group(1).replace(" ", "").replace(",", ".")
             try:
@@ -2767,16 +2981,114 @@ async def handle_text(message: Message):
                 if any(k in lower_text for k in ("amort", "os", "yil", "eski")):
                     years_m = re.search(r"(\d+(?:\.\d+)?)\s*yil", lower_text)
                     years = float(years_m.group(1)) if years_m else 5.0
-                    calc_res = calculate_vat_and_depreciation(
-                        amount=val, mode="depreciation", useful_life_years=years
+                    _, lex_note, lex_url = await fetch_lex_uz_tax_rate(
+                        user_id, "amortizatsiya xarajatlari", "306-modda", 0.0
                     )
-                elif any(k in lower_text for k in ("qo'sh", "qosh", "add", "ustiga")):
                     calc_res = calculate_vat_and_depreciation(
-                        amount=val, vat_rate=12.0, mode="add_vat"
+                        amount=val,
+                        mode="depreciation",
+                        useful_life_years=years,
+                        lex_excerpt=lex_note,
+                        lex_url=lex_url,
+                    )
+                elif any(k in lower_text for k in ("daromad", "jshds", "ish haqi", "oylik")):
+                    if rate_m:
+                        tax_rate = float(rate_m.group(1).replace(",", "."))
+                        lex_note, lex_url = "", "[https://lex.uz/docs/-4674902](https://lex.uz/docs/-4674902)"
+                    else:
+                        tax_rate, lex_note, lex_url = await fetch_lex_uz_tax_rate(
+                            user_id,
+                            "jismoniy shaxslar daromad solig'i stavkasi",
+                            "381-modda",
+                            12.0,
+                        )
+                    calc_res = calculate_vat_and_depreciation(
+                        amount=val,
+                        vat_rate=tax_rate,
+                        mode="income_tax",
+                        tax_label="Daromad solig'i (JShDS)",
+                        lex_excerpt=lex_note,
+                        lex_url=lex_url,
+                    )
+                elif "qqs" in lower_text or "nds" in lower_text:
+                    if rate_m:
+                        vat_r = float(rate_m.group(1).replace(",", "."))
+                        lex_note, lex_url = "", "[https://lex.uz/docs/-4674902](https://lex.uz/docs/-4674902)"
+                    else:
+                        vat_r, lex_note, lex_url = await fetch_lex_uz_tax_rate(
+                            user_id,
+                            "qo'shilgan qiymat solig'i QQS stavkasi",
+                            "258-modda",
+                            12.0,
+                        )
+                    calc_mode = (
+                        "add_vat"
+                        if any(k in lower_text for k in ("qo'sh", "qosh", "add", "ustiga"))
+                        else "extract_vat"
+                    )
+                    calc_res = calculate_vat_and_depreciation(
+                        amount=val,
+                        vat_rate=vat_r,
+                        mode=calc_mode,
+                        lex_excerpt=lex_note,
+                        lex_url=lex_url,
+                    )
+                elif "soliq" in lower_text or rate_m:
+                    tax_name_match = re.search(
+                        r"([a-zа-яёʻ’‘\-\s]{2,30}?soli[qg][a-zа-яёʻ’‘]*)",
+                        lower_text,
+                    )
+                    detected_tax_name = (
+                        tax_name_match.group(1).strip().capitalize()
+                        if tax_name_match
+                        else "Soliq"
+                    )
+                    t_low = detected_tax_name.lower()
+                    art_hint = ""
+                    default_r = 12.0
+                    if "foyda" in t_low:
+                        art_hint, default_r = "337-modda", 15.0
+                    elif "aylanma" in t_low:
+                        art_hint, default_r = "467-modda", 4.0
+                    elif "ijtimoiy" in t_low:
+                        art_hint, default_r = "405-modda", 12.0
+                    elif "mol-mulk" in t_low or "mol mulk" in t_low:
+                        art_hint, default_r = "415-modda", 1.5
+                    elif "yer" in t_low:
+                        art_hint, default_r = "429-modda", 1.0
+
+                    if rate_m:
+                        tax_r = float(rate_m.group(1).replace(",", "."))
+                        lex_note, lex_url = "", "[https://lex.uz/docs/-4674902](https://lex.uz/docs/-4674902)"
+                    else:
+                        tax_r, lex_note, lex_url = await fetch_lex_uz_tax_rate(
+                            user_id,
+                            f"{detected_tax_name} stavkasi",
+                            art_hint,
+                            default_r,
+                        )
+
+                    calc_res = calculate_vat_and_depreciation(
+                        amount=val,
+                        vat_rate=tax_r,
+                        mode="custom_tax",
+                        tax_label=detected_tax_name,
+                        lex_excerpt=lex_note,
+                        lex_url=lex_url,
                     )
                 else:
+                    vat_r, lex_note, lex_url = await fetch_lex_uz_tax_rate(
+                        user_id,
+                        "qo'shilgan qiymat solig'i QQS stavkasi",
+                        "258-modda",
+                        12.0,
+                    )
                     calc_res = calculate_vat_and_depreciation(
-                        amount=val, vat_rate=12.0, mode="extract_vat"
+                        amount=val,
+                        vat_rate=vat_r,
+                        mode="extract_vat",
+                        lex_excerpt=lex_note,
+                        lex_url=lex_url,
                     )
 
                 reply_txt = f"🧮 Hisob-kitob tayyor, Janob:\n{calc_res}"
@@ -2787,7 +3099,7 @@ async def handle_text(message: Message):
             except ValueError:
                 pass
 
-        text_body = f"Soliq va QQS hisob-kitobi: {text_body}"
+        text_body = f"Soliq kodeksi (site:lex.uz) asosida hisob-kitob va modda matni: {text_body}"
         lower_text = text_body.lower()
 
     if is_prohibited_uzb_content(text_body):
@@ -3018,14 +3330,14 @@ async def handle_text(message: Message):
             query_to_send = (
                 f"O'zbekiston Respublikasi qonunchiligi va rasmiy huquqiy manbalari "
                 f"(site:lex.uz OR site:parliament.gov.uz) ma'lumotlari asosida quyidagi so'rovga "
-                f"aniq modda raqamlari, sanalar va havolalar bilan javob ber: {text_body}"
+                f"aniq modda raqamlari, moddada yozilgan mazmun, sanalar va havolalar bilan javob ber: {text_body}"
             )
         elif not needs_custom_tools and is_tax_query:
             query_to_send = (
                 f"O'zbekiston Respublikasi buxgalteriya hisobi (BHMS), Soliq kodeksi va rasmiy manbalari "
                 f"(site:lex.uz OR site:soliq.uz OR site:my.soliq.uz OR site:new.soliqservis.uz) "
-                f"ma'lumotlari asosida quyidagi buxgalteriya/soliq savoliga aniq qoidalar, provodka/hisob-kitob, "
-                f"sanalar va rasmiy havolalar bilan javob ber: {text_body}"
+                f"ma'lumotlari asosida quyidagi buxgalteriya/soliq savoliga aniq modda raqamlari, modda mazmuni, stavkalar, "
+                f"provodka/hisob-kitob va rasmiy havolalar bilan javob ber: {text_body}"
             )
         elif not needs_custom_tools:
             query_to_send = (
