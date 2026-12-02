@@ -8,3 +8,5 @@ aiohttp
 openpyxl
 fpdf2
 yt-dlp
+imageio-ffmpeg
+Pillow
