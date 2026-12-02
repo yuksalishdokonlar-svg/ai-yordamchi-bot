@@ -39,6 +39,9 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from creative_tech import build_creative_tech_guidance
+from finance_notes import create_finance_notes_tools, init_finance_notes_tables
+
 # 1. .env faylidan o'zgaruvchilarni yuklash
 load_dotenv()
 
@@ -529,6 +532,8 @@ def init_db():
             except sqlite3.OperationalError:
                 pass
         conn.commit()
+
+    init_finance_notes_tables(DB_PATH)
 
 
 def is_voice_mode_enabled(user_id: int) -> bool:
@@ -1682,7 +1687,7 @@ def calculate_vat_and_depreciation(
         elif "yer" in t_low:
             modda_info = (
                 "O'zbekiston Respublikasi Soliq kodeksi, 429-modda (Yer solig'i stavkalari) — "
-                "yer uchastkalarining toifasi, joylashuvi va maydoniga qarab yer solig'i stavkalalarini belgilaydi."
+                "yer uchastkalarining toifasi, joylashuvi va maydoniga qarab yer solig'i stavkalarini belgilaydi."
             )
         else:
             modda_info = (
@@ -2146,6 +2151,7 @@ def create_tools_for_user(
         except Exception as e:
             return f"Python fayl yaratishda xatolik: {e}"
 
+    extra_tools = create_finance_notes_tools(DB_PATH, user_id, TIMEZONE_STR)
     return [
         set_reminder,
         update_reminder,
@@ -2161,6 +2167,7 @@ def create_tools_for_user(
         create_pdf_file,
         create_text_file,
         create_python_file,
+        *extra_tools,
     ]
 
 
@@ -2176,6 +2183,22 @@ def should_enable_custom_tools(text: str) -> bool:
         or any(k in lower_text for k in FILE_GEN_KEYWORDS)
         or any(k in lower_text for k in MY_YT_KEYWORDS)
         or any(k in lower_text for k in ("qqs", "amortizatsiya", "hisobla"))
+        or any(
+            k in lower_text
+            for k in (
+                "kirim",
+                "chiqim",
+                "xarajat",
+                "daromad",
+                "byudjet",
+                "moliya",
+                "vazifa",
+                "qayd",
+                "esda tut",
+                "yozib qo'y",
+                "yozib qoy",
+            )
+        )
     )
 
 
@@ -2183,10 +2206,13 @@ def build_chat_config(
     user_id: int,
     custom_tools: list | None = None,
     enable_google_search: bool = True,
+    user_prompt: str = "",
 ):
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S (%A)")
+    creative_guide = build_creative_tech_guidance(user_prompt)
     dynamic_instruction = (
         f"{JARVIS_BASE_INSTRUCTION}\n"
+        f"{creative_guide}\n"
         f"Hozirgi aniq mahalliy sana va vaqt ({TIMEZONE_STR}): {now_str}. "
         f"Bugungi kun va soat holatidagi savollarga shu vaqt asosida javob ber."
     )
@@ -2214,6 +2240,13 @@ async def send_message_with_fallback(
     last_error = None
     quota_hit = False
     auth_hit = False
+    prompt_hint = (
+        message_content
+        if isinstance(message_content, str)
+        else " ".join(x for x in message_content if isinstance(x, str))
+        if isinstance(message_content, (list, tuple))
+        else ""
+    )
 
     for api_key in API_KEYS_POOL:
         key_client = genai.Client(api_key=api_key)
@@ -2237,6 +2270,7 @@ async def send_message_with_fallback(
                     user_id,
                     custom_tools=custom_tools,
                     enable_google_search=use_search,
+                    user_prompt=prompt_hint,
                 )
 
                 try:
@@ -2840,7 +2874,8 @@ async def cmd_start(message: Message):
         "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha kengaytirilgan modullar bilan ishga tushirildi: "
         "lex.uz asosidagi soliq kalkulyatori, formatlangan va formulali Excel (.xlsx) generatori hamda .xlsx fayl tekshiruvchi/tuzatuvchi, "
         "Unicode (.ttf) PDF va .py kod generatori, rus tili darslari (/rus, /rus_lugat, /rus_test) hamda ovozli talaffuz tahlili, "
-        "eslatmalarni ko'chirish va tugmali boshqaruv, YouTube obuna/jonli efir nazorati, kundalik brifing va /backup zaxirasi tayyor."
+        "moliya/vazifa/qaydlar, dasturlash/AI/marketing yordamchisi, eslatmalar, YouTube obuna/jonli efir nazorati, "
+        "kundalik brifing va /backup zaxirasi tayyor."
     )
     save_message_to_db(user_id, "model", welcome_text)
     await send_jarvis_reply(message, welcome_text, force_voice=True)
@@ -3145,7 +3180,7 @@ async def handle_voice(message: Message):
                 "Foydalanuvchining ovozli xabarini tingla va unga J.A.R.V.I.S. sifatida qisqa, tabiiy va aniq javob ber. "
                 "Agar foydalanuvchi ruscha gapirgan yoki rus tili mashqi yuborgan bo'lsa, talaffuz va grammatikani muloyim tahlil qilib, to'g'ri ruscha variantni ko'rsat. "
                 "Ovozli o'qishga qulay bo'lishi uchun ortiqcha belgilarsiz gapir. "
-                "Agar eslatma qo'yish/o'zgartirish, fayl yaratish yoki YouTube akkauntdan video olish/tahlil qilish so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
+                "Agar eslatma qo'yish/o'zgartirish, moliya/vazifa/qayd yozish, fayl yaratish yoki YouTube akkauntdan video olish/tahlil qilish so'ralgan bo'lsa, tegishli funksiyadan foydalan.",
             ],
             use_custom_tools=True,
             enable_google_search=False,
