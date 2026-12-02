@@ -90,12 +90,12 @@ Qoidalar:
 """
 
 FALLBACK_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.7-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
     "gemini-3-flash-preview",
     "gemini-3.1-pro-preview",
     "gemini-4-hydrogen",
@@ -122,6 +122,7 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton(text="📒 Buxgalteriya"),
         ],
         [
+            KeyboardButton(text="🧮 Soliq kalkulyatori"),
             KeyboardButton(text="📚 Kitob (PDF)"),
             KeyboardButton(text="🧹 Xotirani tozalash"),
         ],
@@ -452,7 +453,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id INTEGER PRIMARY KEY,
                 voice_mode INTEGER NOT NULL DEFAULT 1,
-                last_briefing_date TEXT DEFAULT ''
+                last_briefing_date TEXT DEFAULT '',
+                pending_tax_calc INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -496,6 +498,7 @@ def init_db():
             "ALTER TABLE reminders ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE reminders ADD COLUMN category TEXT NOT NULL DEFAULT 'umumiy'",
             "ALTER TABLE user_settings ADD COLUMN last_briefing_date TEXT DEFAULT ''",
+            "ALTER TABLE user_settings ADD COLUMN pending_tax_calc INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 conn.execute(sql_alter)
@@ -553,6 +556,28 @@ def set_last_briefing_date(user_id: int, date_str: str):
             (user_id, date_str),
         )
         conn.commit()
+
+
+def set_pending_tax_calc(user_id: int, active: bool):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO user_settings (user_id, voice_mode, pending_tax_calc)
+            VALUES (?, 1, ?)
+            ON CONFLICT(user_id) DO UPDATE SET pending_tax_calc = excluded.pending_tax_calc
+            """,
+            (user_id, int(active)),
+        )
+        conn.commit()
+
+
+def is_pending_tax_calc(user_id: int) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(pending_tax_calc, 0) FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return bool(row[0]) if row else False
 
 
 def get_next_russian_lesson_state(user_id: int) -> tuple[int, str, str, list[str]]:
@@ -1315,7 +1340,6 @@ def _normalize_category(category: str | None) -> str:
 
 
 def _find_unicode_ttf_font() -> str | None:
-    """Loyiha papkasida yoki tizimda Unicode (.ttf) shrift faylini qidiradi."""
     candidates = [
         "DejaVuSans.ttf",
         "NotoSans-Regular.ttf",
@@ -1333,7 +1357,6 @@ def _find_unicode_ttf_font() -> str | None:
 
 
 def _build_pdf_bytes_from_text(title: str, content: str) -> bytes:
-    """O'zbekcha (lotin/kirill) va ruscha harflarni qo'llab-quvvatlovchi PDF yaratadi."""
     clean_title = (title or "").strip()
     clean_content = (content or "").strip()
 
@@ -2039,7 +2062,6 @@ async def reminder_scheduler():
                     except Exception as send_err:
                         logging.error(f"Eslatma yuborishda xatolik (ID={r_id}): {send_err}")
 
-            # Kundalik ertalabki brifing
             if (
                 now.hour == BRIEFING_HOUR
                 and now.minute >= BRIEFING_MINUTE
@@ -2289,10 +2311,11 @@ async def cmd_start(message: Message):
     user_id = message.from_user.id
     clear_history_in_db(user_id)
     set_voice_mode(user_id, True)
+    set_pending_tax_calc(user_id, False)
 
     welcome_text = (
         "Xush kelibsiz, Janob. J.A.R.V.I.S. tizimi barcha yangilangan modullar bilan ishga tushirildi: "
-        "QQS va amortizatsiya kalkulyatori, Unicode (.ttf) PDF generatori, sekin va odatiy tezlikdagi rus tili talaffuzi, "
+        "Soliq kalkulyatori menyusi va hisob-kitobi, Unicode (.ttf) PDF generatori, sekin va odatiy tezlikdagi rus tili talaffuzi, "
         "har soatda YouTube obunalari va jonli translyatsiyalar tahlili, kundalik brifing, "
         "ishonchli ochiq kutubxonalardan PDF kitob yuklash, rasm/video/hujjat tahlili hamda rasmiy manbalar tayyor."
     )
@@ -2681,24 +2704,40 @@ async def handle_text(message: Message):
     lower_text = text_body.lower()
 
     if text_body == "📋 Eslatmalar":
+        set_pending_tax_calc(user_id, False)
         text_body = "Barcha faol eslatmalarimni ko'rsat"
         lower_text = text_body.lower()
     elif text_body == "🔊 Ovoz rejimi":
+        set_pending_tax_calc(user_id, False)
         await cmd_voice_toggle(message)
         return
     elif text_body == "📊 YouTube tahlil":
+        set_pending_tax_calc(user_id, False)
         text_body = "YouTube akkauntimni tahlil qilib, qaysi mavzuda ko'p video ko'rayotganimga qarab tavsiyalar ber"
         lower_text = text_body.lower()
     elif text_body == "🌅 Brifing":
+        set_pending_tax_calc(user_id, False)
         await cmd_briefing(message)
         return
     elif text_body == "🇷🇺 Rus tili":
+        set_pending_tax_calc(user_id, False)
         await cmd_russian_lesson(message)
         return
     elif text_body == "📒 Buxgalteriya":
+        set_pending_tax_calc(user_id, False)
         await cmd_accounting_drill(message)
         return
+    elif text_body == "🧮 Soliq kalkulyatori":
+        set_pending_tax_calc(user_id, True)
+        await message.answer(
+            "Soliq kalkulyatori faol, Janob. Summani va amalni yozing "
+            "(masalan: '112000000' — standart 12% QQS ajratish, '50000000 qqs qosh' yoki '120000000 5 yil amortizatsiya'). "
+            "Chiqish uchun 'bekor' deb yozing.",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
+        return
     elif text_body == "📚 Kitob (PDF)":
+        set_pending_tax_calc(user_id, False)
         await message.answer(
             "Qaysi kitob yoki hujjatning PDF nusxasi kerak, Janob? "
             "(Masalan: 'O‘tkan kunlar kitobini pdf yuklab ber' yoki 'Soliq kodeksi pdf')",
@@ -2706,8 +2745,50 @@ async def handle_text(message: Message):
         )
         return
     elif text_body == "🧹 Xotirani tozalash":
+        set_pending_tax_calc(user_id, False)
         await cmd_clear(message)
         return
+
+    if is_pending_tax_calc(user_id):
+        if lower_text in ("bekor", "chiqish", "stop", "cancel"):
+            set_pending_tax_calc(user_id, False)
+            await message.answer(
+                "Soliq kalkulyatori rejimi yopildi, Janob.",
+                reply_markup=MAIN_MENU_KEYBOARD,
+            )
+            return
+
+        set_pending_tax_calc(user_id, False)
+        num_match = re.search(r"(\d[\d\s.,]*)", text_body)
+        if num_match:
+            raw_num = num_match.group(1).replace(" ", "").replace(",", ".")
+            try:
+                val = float(raw_num)
+                if any(k in lower_text for k in ("amort", "os", "yil", "eski")):
+                    years_m = re.search(r"(\d+(?:\.\d+)?)\s*yil", lower_text)
+                    years = float(years_m.group(1)) if years_m else 5.0
+                    calc_res = calculate_vat_and_depreciation(
+                        amount=val, mode="depreciation", useful_life_years=years
+                    )
+                elif any(k in lower_text for k in ("qo'sh", "qosh", "add", "ustiga")):
+                    calc_res = calculate_vat_and_depreciation(
+                        amount=val, vat_rate=12.0, mode="add_vat"
+                    )
+                else:
+                    calc_res = calculate_vat_and_depreciation(
+                        amount=val, vat_rate=12.0, mode="extract_vat"
+                    )
+
+                reply_txt = f"🧮 Hisob-kitob tayyor, Janob:\n{calc_res}"
+                save_message_to_db(user_id, "user", text_body)
+                save_message_to_db(user_id, "model", reply_txt)
+                await send_jarvis_reply(message, reply_txt)
+                return
+            except ValueError:
+                pass
+
+        text_body = f"Soliq va QQS hisob-kitobi: {text_body}"
+        lower_text = text_body.lower()
 
     if is_prohibited_uzb_content(text_body):
         await message.answer(
