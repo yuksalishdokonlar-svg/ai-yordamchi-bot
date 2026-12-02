@@ -131,8 +131,16 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton(text="📒 Buxgalteriya"),
         ],
         [
+            KeyboardButton(text="💰 Moliya"),
+            KeyboardButton(text="✅ Vazifalar"),
+            KeyboardButton(text="📝 Qaydlar"),
+        ],
+        [
+            KeyboardButton(text="💻 IT / AI / Marketing"),
             KeyboardButton(text="🧮 Soliq kalkulyatori"),
             KeyboardButton(text="📚 Kitob (PDF)"),
+        ],
+        [
             KeyboardButton(text="🧹 Xotirani tozalash"),
         ],
     ],
@@ -3367,6 +3375,28 @@ async def handle_text(message: Message):
     elif text_body == "📒 Buxgalteriya":
         set_pending_tax_calc(user_id, False)
         await cmd_accounting_drill(message)
+        return
+    elif text_body == "💰 Moliya":
+        set_pending_tax_calc(user_id, False)
+        text_body = "Oxirgi 30 kunlik kirim-chiqim moliya hisobotimni ko'rsat"
+        lower_text = text_body.lower()
+    elif text_body == "✅ Vazifalar":
+        set_pending_tax_calc(user_id, False)
+        text_body = "Barcha faol vazifalarim ro'yxatini ko'rsat"
+        lower_text = text_body.lower()
+    elif text_body == "📝 Qaydlar":
+        set_pending_tax_calc(user_id, False)
+        text_body = "Oxirgi saqlangan tezkor qaydlarimni ko'rsat"
+        lower_text = text_body.lower()
+    elif text_body == "💻 IT / AI / Marketing":
+        set_pending_tax_calc(user_id, False)
+        await message.answer(
+            "IT, AI va Marketing yordamchisi faol, Janob. Istalgan so‘rov yozing:\n"
+            "• Dasturlash: 'Python skript yozib ber' yoki 'koddagi xatoni top'\n"
+            "• AI / Prompt: 'Telegram bot uchun tizimli prompt tuz'\n"
+            "• Marketing: 'Instagram/Telegram uchun 7 kunlik kontent-reja va reklama matni tuz'",
+            reply_markup=MAIN_MENU_KEYBOARD,
+        )
         return
     elif text_body == "🧮 Soliq kalkulyatori":
         set_pending_tax_calc(user_id, True)
